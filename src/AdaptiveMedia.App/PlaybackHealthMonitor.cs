@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Text.Json;
 
 namespace AdaptiveMedia;
@@ -32,6 +33,10 @@ public sealed class PlaybackHealthMonitor
     private readonly PlaybackHealthClassifier _classifier;
     private readonly object _gate = new();
     private volatile string? _endFileReason;
+    private volatile bool _fileEventsConnected;
+    private long? _currentPlaylistEntry;
+    private long _fileEpoch;
+    private long _lastAnsweredEpoch;
 
     public PlaybackHealthMonitor(long attemptId, string pipeName, string runtime, PlaybackHealthPolicy? policy = null)
     {
@@ -47,8 +52,7 @@ public sealed class PlaybackHealthMonitor
     public bool StopRequested { get; private set; }
     /// <summary>Why the player said the file ended, if it said so before exiting.</summary>
     public string? EndFileReason => _endFileReason;
-    /// <summary>An end-file reason seen by a dedicated event listener.</summary>
-    public void RecordEndFile(string reason) => _endFileReason = reason;
+    internal bool FileEventsConnected => _fileEventsConnected;
     public event Action<PlaybackHealthTransition>? Transitioned;
 
     public bool RecoveryStop { get; private set; }
@@ -65,8 +69,60 @@ public sealed class PlaybackHealthMonitor
         lock (_gate)
             transition = _classifier.Finish(new PlaybackEnd { AttemptId = AttemptId, At = at,
                 ProcessStarted = processStarted, ExitCode = exitCode, StopRequested = StopRequested, RecoveryStop = RecoveryStop,
-                EndFileReason = _endFileReason });
+                EndFileReason = _endFileReason, SampleMatchesFinalFile = _lastAnsweredEpoch == _fileEpoch });
         if (transition is not null) Transitioned?.Invoke(transition);
+    }
+
+    /// <summary>Keep terminal evidence between polls. The attempt drains this
+    /// connection after the player exits, within its own short deadline.</summary>
+    internal async Task ListenForFileEventsAsync(CancellationToken token)
+    {
+        try
+        {
+            using var pipe = new NamedPipeClientStream(".", _pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            connectTimeout.CancelAfter(TimeSpan.FromSeconds(10));
+            while (!pipe.IsConnected)
+            {
+                try { await pipe.ConnectAsync(connectTimeout.Token); }
+                catch (IOException) { await Task.Delay(100, connectTimeout.Token); }
+            }
+            _fileEventsConnected = true;
+            using var reader = new StreamReader(pipe);
+            while (await reader.ReadLineAsync(token) is { } line)
+            {
+                try
+                {
+                    using var message = JsonDocument.Parse(line);
+                    ObserveFileEvent(message.RootElement);
+                }
+                catch (JsonException) { /* Continue reading after a malformed message. */ }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or TimeoutException or UnauthorizedAccessException) { }
+    }
+
+    private void ObserveFileEvent(JsonElement message)
+    {
+        if (message.ValueKind != JsonValueKind.Object || !message.TryGetProperty("event", out var name) ||
+            name.ValueKind != JsonValueKind.String) return;
+        long? entry = message.TryGetProperty("playlist_entry_id", out var id) && id.ValueKind == JsonValueKind.Number &&
+            id.TryGetInt64(out long value) ? value : null;
+        switch (name.GetString())
+        {
+            case "start-file" when entry is not null:
+                lock (_gate)
+                {
+                    _currentPlaylistEntry = entry;
+                    _endFileReason = null;
+                    _fileEpoch++;
+                }
+                break;
+            case "end-file" when _currentPlaylistEntry is null || entry == _currentPlaylistEntry:
+                if (message.TryGetProperty("reason", out var reason) && reason.ValueKind == JsonValueKind.String)
+                    _endFileReason = reason.GetString();
+                break;
+        }
     }
 
     public async Task RunAsync(Task startupMonitorConnected, Stopwatch clock, CancellationToken token)
@@ -77,10 +133,20 @@ public sealed class PlaybackHealthMonitor
         {
             while (!token.IsCancellationRequested)
             {
+                long fileEpoch;
+                lock (_gate) fileEpoch = _fileEpoch;
                 (var sample, ipc) = await ReadAsync(ipc, clock, token);
                 if (token.IsCancellationRequested) return;
-                PlaybackHealthTransition? transition;
-                lock (_gate) transition = _classifier.Observe(sample);
+                PlaybackHealthTransition? transition = null;
+                lock (_gate)
+                {
+                    // A poll straddling a playlist transition cannot describe either file reliably.
+                    if (fileEpoch == _fileEpoch)
+                    {
+                        if (sample.Responsive) _lastAnsweredEpoch = fileEpoch;
+                        transition = _classifier.Observe(sample);
+                    }
+                }
                 if (transition is not null) Transitioned?.Invoke(transition);
                 await Task.Delay(_policy.SampleInterval, token);
             }
@@ -101,7 +167,7 @@ public sealed class PlaybackHealthMonitor
         {
             if (ipc is null)
             {
-                ipc = new MpvIpc(_pipeName) { EventReceived = OnEvent };
+                ipc = new MpvIpc(_pipeName);
                 await ipc.ConnectAsync(timeout.Token);
             }
             foreach (string name in Properties)
@@ -119,13 +185,6 @@ public sealed class PlaybackHealthMonitor
             return (new PlaybackHealthSample { AttemptId = AttemptId, At = sent, Responsive = false }, null);
         }
         return (Normalize(AttemptId, clock.Elapsed, values), ipc);
-    }
-
-    private void OnEvent(JsonElement message)
-    {
-        if (message.TryGetProperty("event", out var name) && name.GetString() == "end-file" &&
-            message.TryGetProperty("reason", out var reason) && reason.ValueKind == JsonValueKind.String)
-            _endFileReason = reason.GetString();
     }
 
     /// <summary>Turn raw property replies into a sample. Only values of the

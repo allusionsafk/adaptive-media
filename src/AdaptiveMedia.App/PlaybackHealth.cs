@@ -152,6 +152,8 @@ public sealed record PlaybackEnd
     /// <summary>The reason from the player's last end-file event, when one was
     /// received (eof, stop, quit, error, redirect).</summary>
     public string? EndFileReason { get; init; }
+    /// <summary>Whether the most recent answered poll belongs to the final file.</summary>
+    public bool SampleMatchesFinalFile { get; init; } = true;
     /// <summary>DemiMedia stopped this player to recover from a hard failure.
     /// Decided before everything else, and never read as a user stop.</summary>
     public bool RecoveryStop { get; init; }
@@ -377,12 +379,12 @@ public sealed class PlaybackHealthClassifier
             return (SustainedPlaybackHealth.UserStopped, "The player was stopped from outside.");
         if (end.ExitCode != 0)
             return (SustainedPlaybackHealth.RuntimeFailure, $"The player exited with an error ({end.ExitCode}).");
-        // A clean exit is either the end of the media or someone closing the player.
-        if (end.EndFileReason == "eof" || ReachedEnd())
-            return (SustainedPlaybackHealth.EndedNormally, "Playback reached the end of the media.");
+        // The player's explicit stop reason takes priority over the last position estimate.
         if (end.EndFileReason is "quit" or "stop")
             return (SustainedPlaybackHealth.UserStopped, "The player was closed before the end of the media.");
-        if (!_progressed || _lastAnswered is null)
+        if (end.EndFileReason == "eof" || (end.SampleMatchesFinalFile && ReachedEnd()))
+            return (SustainedPlaybackHealth.EndedNormally, "Playback reached the end of the media.");
+        if (!end.SampleMatchesFinalFile || !_progressed || _lastAnswered is null)
             return (SustainedPlaybackHealth.Unknown, "Playback ended before enough was observed to say how.");
         return (SustainedPlaybackHealth.UserStopped, "The player was closed before the end of the media.");
     }

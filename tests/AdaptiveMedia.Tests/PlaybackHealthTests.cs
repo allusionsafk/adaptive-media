@@ -249,6 +249,10 @@ internal static class PlaybackHealthTests
             var (c2, p2) = Fresh();
             p2.Run(30);
             Check(p2.End(0) == SustainedPlaybackHealth.UserStopped, "closing the player mid-file is UserStopped, not EndedNormally");
+            var (_, nearEnd) = Fresh();
+            nearEnd.Duration = 30; nearEnd.Run(29);
+            Check(nearEnd.End(0, reason: "quit") == SustainedPlaybackHealth.UserStopped,
+                "an explicit quit takes precedence over the position-based EOF estimate");
             var (c3, p3) = Fresh();
             p3.Run(30);
             Check(p3.End(unchecked((int)0xC0000005), stop: true) == SustainedPlaybackHealth.UserStopped, "a requested stop that exits untidily is still UserStopped");

@@ -37,6 +37,7 @@ internal static class PlaybackRecoveryTests
             return 0;
         }
         string mode = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "behavior.txt"));
+        bool shortSession = mode is "short-eof" or "short-quit" or "playlist-transition";
         string? startArgument = args.FirstOrDefault(x => x.StartsWith("--start="))?[8..];
         File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "launches.txt"), mode + (startArgument is null ? "" : "|start=" + startArgument) + "\n");
         if (mode == "fail") return 1;
@@ -70,11 +71,14 @@ internal static class PlaybackRecoveryTests
         bool Frozen() => mode is "freeze" or "freeze-crash" && Elapsed() > 1.0;
 
         var exit = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstHealthPoll = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool playlistAdvanced = false;
         // Like mpv, events go to every connected client.
         var writers = new List<StreamWriter>();
         using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         async Task Serve(NamedPipeServerStream pipe)
         {
+            bool healthClient = false;
             try
             {
                 using var reader = new StreamReader(pipe, leaveOpen: true);
@@ -84,11 +88,12 @@ internal static class PlaybackRecoveryTests
                 {
                     lock (gate) playing ??= Stopwatch.StartNew();
                     // A frozen player reads nothing more and answers nothing.
-                    if (Frozen()) await Task.Delay(Timeout.Infinite, lifetime.Token);
+                    if (Frozen() || Volatile.Read(ref playlistAdvanced)) await Task.Delay(Timeout.Infinite, lifetime.Token);
                     using var message = JsonDocument.Parse(line);
                     var command = message.RootElement.GetProperty("command");
                     string name = command[0].GetString()!;
                     string? prop = command.GetArrayLength() > 1 ? command[1].GetString() : null;
+                    if (prop == "container-fps") healthClient = true;
                     object? data = prop switch
                     {
                         "mpv-version" => version,
@@ -99,13 +104,21 @@ internal static class PlaybackRecoveryTests
                         "hwdec-current" when mode == "play" => "no",
                         "gpu-api" => "d3d11",
                         "gpu-context" => "d3d11",
+                        "time-pos" when shortSession => 0.25,
+                        "duration" when shortSession => 2.0,
                         "time-pos" when progresses => Position(),
                         "duration" when progresses => 600.0,
                         "pause" when progresses => mode == "pause" && Elapsed() > 0.6,
                         "paused-for-cache" or "seeking" or "eof-reached" when progresses => false,
                         _ => null
                     };
-                    await writer.WriteLineAsync(JsonSerializer.Serialize(new { request_id = message.RootElement.GetProperty("request_id").GetInt32(), error = name == "quit" && mode == "reject-stop" ? "command failed" : data is null && name == "get_property" ? "property unavailable" : "success", data }));
+                    var response = JsonSerializer.Serialize(new { request_id = message.RootElement.GetProperty("request_id").GetInt32(), error = name == "quit" && mode == "reject-stop" ? "command failed" : data is null && name == "get_property" ? "property unavailable" : "success", data });
+                    if (shortSession)
+                    {
+                        lock (writer) writer.WriteLine(response);
+                        if (healthClient && prop == "vo-delayed-frame-count") firstHealthPoll.TrySetResult();
+                    }
+                    else await writer.WriteLineAsync(response);
                     // stop-fault: a teardown fault after a requested stop, as the FRUC runtime showed.
                     if (name == "quit") { exit.TrySetResult(mode == "reject-stop" ? 1 : mode == "stop-fault" ? unchecked((int)0xC0000005) : 0); return; }
                     // The monitor has consumed a complete poll and, for partial, its log.
@@ -128,6 +141,30 @@ internal static class PlaybackRecoveryTests
                 _ = Serve(pipe);
             }
         });
+        // Short clips can end between health polls, leaving the terminal event as
+        // the only direct report of what happened.
+        if (shortSession)
+            _ = Task.Run(async () =>
+            {
+                await firstHealthPoll.Task.WaitAsync(lifetime.Token);
+                await Task.Delay(100);
+                if (mode == "playlist-transition") Volatile.Write(ref playlistAdvanced, true);
+                StreamWriter[] all; lock (writers) all = writers.ToArray();
+                string reason = mode == "short-quit" ? "quit" : "eof";
+                foreach (var writer in all)
+                    try
+                    {
+                        lock (writer)
+                        {
+                            writer.WriteLine(JsonSerializer.Serialize(new { @event = "end-file", reason, playlist_entry_id = 1 }));
+                            if (mode == "playlist-transition") writer.WriteLine("""{"event":"start-file","playlist_entry_id":2}""");
+                        }
+                    }
+                    catch (Exception ex) when (ex is IOException or ObjectDisposedException) { }
+                // Allow event readers to drain before the process closes its pipes.
+                await Task.Delay(50);
+                exit.TrySetResult(0);
+            });
         // eof-fault: the file ends normally, then the player faults on the way out.
         if (mode == "eof-fault")
             _ = Task.Run(async () =>
@@ -229,6 +266,24 @@ internal static class PlaybackRecoveryTests
                   nativeAudio.Reasons.Any(x => x.Contains("passthrough is unavailable")),
                 "RECOVERY: native DV keeps the audio request visible but does not pretend to plan unqualified passthrough");
             if (only == "probe") return;
+            if (only is null or "stable-end")
+            {
+                var stableService = new PlaybackService { NativeDolbyVision = null };
+                foreach (var (mode, expected) in new[] { ("short-eof", SustainedPlaybackHealth.EndedNormally),
+                    ("short-quit", SustainedPlaybackHealth.UserStopped),
+                    ("playlist-transition", SustainedPlaybackHealth.Unknown) })
+                {
+                    File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), mode);
+                    var stable = await stableService.PrepareAsync([media], new("Reference", "Off", "Off", false, false),
+                        new SystemSummary { MpvPath = stableExe }, new AppSettings { AutoHdrSwitch = false }, new(1280, 720));
+                    int exitCode = await stableService.LaunchAsync(stable, 3);
+                    check(exitCode == 0 && stableService.LastPlaybackHealth?.State == expected,
+                        $"STABLE END: {mode} expected {expected}, observed {stableService.LastPlaybackHealth?.State} " +
+                        $"after {stableService.LastPlaybackHealth?.SamplesAccepted} samples (exit {exitCode}). {stableService.LastReport?.Error}");
+                }
+                File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), "base");
+                if (only == "stable-end") return;
+            }
             void Mode(NativeDvRuntimeDescriptor d, string mode) => File.WriteAllText(Path.Combine(storeRoot, d.VersionId, "behavior.txt"), mode);
             if (only is null or "validation")
             {
