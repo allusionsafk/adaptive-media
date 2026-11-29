@@ -824,35 +824,6 @@ public sealed class PlaybackService
         Announce(PlaybackRecoveryText.Describe(decision, null));
     }
 
-    /// <summary>Reads every event the player broadcasts on its own connection and
-    /// records why the file ended. Ends when the player closes the pipe.</summary>
-    private static async Task ListenForEndFileAsync(string pipeName, PlaybackHealthMonitor health, CancellationToken token)
-    {
-        try
-        {
-            using var pipe = new System.IO.Pipes.NamedPipeClientStream(".", pipeName, System.IO.Pipes.PipeDirection.InOut,
-                System.IO.Pipes.PipeOptions.Asynchronous);
-            var connectBy = Stopwatch.StartNew();
-            while (!pipe.IsConnected)
-            {
-                try { await pipe.ConnectAsync(250, token); }
-                catch (TimeoutException) { if (connectBy.Elapsed > TimeSpan.FromSeconds(30)) return; }
-                catch (IOException) { if (connectBy.Elapsed > TimeSpan.FromSeconds(30)) return; await Task.Delay(100, token); }
-            }
-            using var reader = new StreamReader(pipe);
-            while (await reader.ReadLineAsync(token) is { } line)
-            {
-                if (!line.Contains("end-file", StringComparison.Ordinal)) continue;
-                using var message = JsonDocument.Parse(line);
-                var root = message.RootElement;
-                if (root.TryGetProperty("event", out var name) && name.GetString() == "end-file" &&
-                    root.TryGetProperty("reason", out var reason) && reason.ValueKind == JsonValueKind.String)
-                    health.RecordEndFile(reason.GetString()!);
-            }
-        }
-        catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or UnauthorizedAccessException or ObjectDisposedException) { }
-    }
-
     /// <summary>A Generated Motion runtime asked to stop gets a short graceful window;
     /// after that this exact process is terminated. The playback is already over, so
     /// OS cleanup is preferred to waiting on vendor teardown.</summary>
@@ -1054,21 +1025,19 @@ public sealed class PlaybackService
         using var cancellation = new CancellationTokenSource();
         var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task monitor = MonitorAsync(plan, stopAfterSeconds, cancellation.Token, connected, health, evidence, process);
-        // The polling connections only see events in passing; the experimental runtime
-        // needs to know reliably that a film ended before it exited.
-        // It has its own token: at exit it may still hold the player's last lines.
+        // File-end events arrive between polls and can still be buffered at exit.
         using var listenerStop = new CancellationTokenSource();
-        Task endListener = plan.Renderer == GeneratedMotionPolicy.Renderer
-            ? ListenForEndFileAsync(plan.PipeName, health, listenerStop.Token) : Task.CompletedTask;
+        Task endListener = health.ListenForFileEventsAsync(listenerStop.Token);
         Task sampling = health.RunAsync(connected.Task, clock, cancellation.Token);
         await process.WaitForExitAsync();
         DiagnosticsStore.Event("info", "player-exited", "Player process exited.");
         cancellation.Cancel();
         try { await monitor; } catch (OperationCanceledException) { }
         try { await sampling; } catch (OperationCanceledException) { }
-        // The pipe closing ends the listener; the deadline only bounds a stuck read.
-        listenerStop.CancelAfter(TimeSpan.FromSeconds(1));
-        try { await endListener; } catch (OperationCanceledException) { }
+        // A player that exits before opening IPC has nothing to drain.
+        if (health.FileEventsConnected) listenerStop.CancelAfter(TimeSpan.FromSeconds(1));
+        else listenerStop.Cancel();
+        await endListener;
         await recoveryStop;
         int exitCode = process.ExitCode;
         // The experimental runtime may fault inside vendor teardown after the film has

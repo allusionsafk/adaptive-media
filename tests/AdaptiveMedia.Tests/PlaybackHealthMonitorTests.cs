@@ -44,6 +44,46 @@ internal static class PlaybackHealthMonitorTests
             Check(run.IsCompletedSuccessfully, "a player closing its connection while the attempt is cancelled cannot fault the sampler");
             Check(monitor.Snapshot().State == SustainedPlaybackHealth.Starting, "no health is claimed from a connection that produced nothing");
         }
+        // A new entry invalidates the previous item's terminal evidence, even if
+        // its own end event is absent or a stale event arrives out of order.
+        {
+            string pipeName = "adaptive-playlist-" + Guid.NewGuid().ToString("N");
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1,
+                PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            var monitor = new PlaybackHealthMonitor(3, pipeName, "stable player", fast);
+            var listening = monitor.ListenForFileEventsAsync(deadline.Token);
+            await pipe.WaitForConnectionAsync(deadline.Token);
+            await using (var writer = new StreamWriter(pipe))
+            {
+                await writer.WriteLineAsync("""{"event":"start-file","playlist_entry_id":1}""");
+                await writer.WriteLineAsync("""{"event":"end-file","playlist_entry_id":1,"reason":"error"}""");
+                await writer.WriteLineAsync("""{"event":"start-file","playlist_entry_id":2}""");
+                await writer.WriteLineAsync("""{"event":"start-file","playlist_entry_id":"invalid"}""");
+                await writer.WriteLineAsync("""{"event":"end-file","playlist_entry_id":1,"reason":"eof"}""");
+            }
+            await listening.WaitAsync(deadline.Token);
+            Check(monitor.EndFileReason is null, "a prior or mismatched playlist entry cannot supply the current entry's end reason");
+        }
+        {
+            string pipeName = "adaptive-file-events-" + Guid.NewGuid().ToString("N");
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1,
+                PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            var monitor = new PlaybackHealthMonitor(4, pipeName, "stable player", fast);
+            var listening = monitor.ListenForFileEventsAsync(deadline.Token);
+            await pipe.WaitForConnectionAsync(deadline.Token);
+            await using (var writer = new StreamWriter(pipe))
+            {
+                await writer.WriteLineAsync("""{"event":"start-file","playlist_entry_id":7}""");
+                await writer.WriteLineAsync("{");
+                await writer.WriteLineAsync("[]");
+                await writer.WriteLineAsync("""{"event":"end-file","playlist_entry_id":"7","reason":"error"}""");
+                await writer.WriteLineAsync("""{"event":"end-file","playlist_entry_id":7,"reason":"quit"}""");
+            }
+            await listening.WaitAsync(deadline.Token);
+            Check(monitor.EndFileReason == "quit", "bad messages leave the listener able to capture the current entry's stop");
+        }
         return count;
     }
 }
