@@ -1,8 +1,22 @@
 -- Tracks the actual video rectangle after resize, fullscreen, monitor or playlist changes.
 -- The driver owns RTX activation; a configured filter is never proof of driver activity.
 local mp = require 'mp'
-local options = { sr = 'no', hdr = 'no', fit = 'no' }
+local options = { sr = 'no', hdr = 'no', fit = 'no', resume_index = -1, resume_start = '' }
 require('mp.options').read_options(options, 'adaptive-playback')
+
+-- A compatibility replacement seeks only the verified playlist item. A global
+-- start option would also seek every later file in the queue.
+local resume_start = tonumber(options.resume_start)
+if options.resume_index >= 0 and resume_start and resume_start >= 0 then
+    local applied = false
+    mp.add_hook('on_load', 50, function()
+        if applied or mp.get_property_number('playlist-playing-pos') ~= options.resume_index then return end
+        applied = true
+        local ok, err = mp.set_property('file-local-options/start', options.resume_start)
+        if not ok then mp.msg.warn('Could not apply playlist recovery seek: ' .. tostring(err)) end
+    end)
+end
+
 local timer, last, failed = nil, nil, false
 local function state(text)
     mp.set_property_native('user-data/adaptive/state', text)

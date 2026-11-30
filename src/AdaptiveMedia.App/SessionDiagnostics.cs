@@ -53,7 +53,7 @@ public static class DiagnosticsStore
             p.Requested.Profile, p.Requested.UpscaleMode, p.Requested.MotionMode, p.Requested.FitMode,
             p.Requested.Cleanup, p.Requested.CleanupMode, p.Requested.RtxHdr, p.Source, p.Target, p.Renderer, p.RtxSrConstructed,
             p.RtxHdrConstructed, p.FitPlanned, p.Scale, p.Color, p.BitstreamRequested, p.BitstreamPlanned,
-            p.UserResumeAt, p.RecoveryResumeAt, p.Reasons, p.ArgumentVectorSha256,
+            p.UserResumeAt, p.RecoveryResumeAt, p.RecoveryPlaylistIndex, p.Reasons, p.ArgumentVectorSha256,
             Arguments = p.Arguments.TakeWhile(x => x != "--").Select(x => x.StartsWith("--config-dir=") ? "--config-dir=[managed]" :
                 x.StartsWith("--script=") ? "--script=[managed runtime]" : x.StartsWith("--input-ipc-server=") ? "--input-ipc-server=[session]" :
                 x.StartsWith("--watch-later-dir=") ? "--watch-later-dir=[managed state]" :
