@@ -125,6 +125,7 @@ public sealed record PlaybackHealthSample
     public required long AttemptId { get; init; }
     /// <summary>Monotonic time since the attempt began.</summary>
     public required TimeSpan At { get; init; }
+    internal long SourceEpoch { get; init; }
     /// <summary>The diagnostics connection answered this poll.</summary>
     public bool Responsive { get; init; } = true;
     public double? Position { get; init; }
@@ -188,6 +189,7 @@ public sealed record PlaybackHealthSnapshot
     /// attempt confirmed by forward progress, rewound slightly and clamped to the
     /// duration. Null when no progress was ever confirmed.</summary>
     public double? ResumePosition { get; init; }
+    public int? ResumePlaylistIndex { get; init; }
     public IReadOnlyList<PlaybackHealthTransition> Transitions { get; init; } = [];
     public bool IsTerminal => PlaybackHealthClassifier.IsTerminal(State);
 }
@@ -276,6 +278,12 @@ public sealed class PlaybackHealthClassifier
         _accepted++;
         var previous = _last;
         _last = sample;
+        bool sourceChanged = previous is not null && sample.SourceEpoch != previous.SourceEpoch;
+        if (sourceChanged)
+        {
+            _anchorPosition = null;
+            _confirmedPosition = null;
+        }
 
         if (!sample.Responsive)
         {
@@ -303,7 +311,7 @@ public sealed class PlaybackHealthClassifier
         // player; a playing one must also show progress, exactly like a stall.
         if (_state == SustainedPlaybackHealth.Frozen && _activity != PlaybackActivity.Playing)
             Move(_presentationState, sample.At, "The player is answering again.");
-        bool discontinuity = IsDiscontinuity(previous, sample);
+        bool discontinuity = sourceChanged || IsDiscontinuity(previous, sample);
         if (discontinuity) _discontinuities++;
 
         // Not expected to advance: pause, buffering, seeking and the end of the

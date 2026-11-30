@@ -315,8 +315,10 @@ public static class PlaybackTruthBuilder
                 color.RendererTarget is ColorDelivery.Pq or ColorDelivery.Hlg or ColorDelivery.Hdr10 ? "Source HDR preserved on planned HDR renderer path" :
                 color.RendererTarget == ColorDelivery.Unknown ? "Renderer color target unclassified; output awaits observation" :
                 "SDR renderer target planned");
-        if (plan.RecoveryResumeAt is double recoveryAt)
-            lines.Add("Automatic recovery resume near " + PlaybackRecoveryText.Position(recoveryAt));
+        if (plan.RecoveryResumeAt is double recoveryAt && plan.RecoveryPlaylistIndex is int playlistIndex)
+            lines.Add($"Automatic recovery requested a seek near {PlaybackRecoveryText.Position(recoveryAt)} in playlist item {playlistIndex + 1}");
+        else if (plan.RecoveryResumeAt is double singleRecoveryAt)
+            lines.Add("Automatic recovery resume near " + PlaybackRecoveryText.Position(singleRecoveryAt));
         else if (plan.UserResumeAt is double userAt)
             lines.Add("User resume near " + PlaybackRecoveryText.Position(userAt));
         return lines;
@@ -502,7 +504,9 @@ public static class PlaybackTruthBuilder
     {
         if (record.Step == nameof(PlaybackRecoveryStep.NoRecoveryAvailable)) return "Unavailable for this player";
         if (record.LaunchedKind is not { } kind) return "Failed: no replacement player started";
-        string where = record.LaunchedResumeAt is double at ? " · resumed near " + PlaybackRecoveryText.Position(at) : " · restarted from beginning";
+        string where = record.LaunchedPlaylistIndex is int item && record.ResumeAt is double requested
+            ? $" · requested a seek near {PlaybackRecoveryText.Position(requested)} in playlist item {item + 1}"
+            : record.LaunchedResumeAt is double at ? " · resumed near " + PlaybackRecoveryText.Position(at) : " · restarted from beginning";
         return (kind == PlaybackAttemptKind.NativePrevious ? "Previous verified native runtime" : "Stable playback") + where;
     }
 
