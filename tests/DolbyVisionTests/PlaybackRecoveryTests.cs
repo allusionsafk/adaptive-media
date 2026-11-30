@@ -266,6 +266,34 @@ internal static class PlaybackRecoveryTests
                   nativeAudio.Reasons.Any(x => x.Contains("passthrough is unavailable")),
                 "RECOVERY: native DV keeps the audio request visible but does not pretend to plan unqualified passthrough");
             if (only == "probe") return;
+            if (only is null or "resume-policy")
+            {
+                string owned = WatchLaterResume.OwnedDirectory(root);
+                const string resumeOff = "--resume-playback=no";
+                string ownedOption = "--watch-later-dir=" + owned;
+                var fromBeginning = WatchLaterResume.ApplyChoice(disabled, null, resume: false, owned);
+                var retryFromBeginning = PlaybackService.CompatibilityRetryPlan(fromBeginning, "config");
+                string[] retryOptions = retryFromBeginning.Arguments.TakeWhile(x => x != "--").ToArray();
+                check(retryOptions.Count(x => x == resumeOff) == 1 && retryOptions.Count(x => x == ownedOption) == 1 &&
+                      !retryOptions.Any(x => x.StartsWith("--start=")) && retryFromBeginning.UserResumeAt is null,
+                    "RESUME POLICY: a retry keeps Start from beginning and the owned bookmark directory");
+
+                var offer = new WatchLaterOffer(media, 42, Path.Combine(owned, "fixture"), DateTime.UtcNow);
+                var resumed = WatchLaterResume.ApplyChoice(disabled, offer, resume: true, owned);
+                var retryResume = PlaybackService.CompatibilityRetryPlan(resumed, "config");
+                string[] resumeOptions = retryResume.Arguments.TakeWhile(x => x != "--").ToArray();
+                check(resumeOptions.Count(x => x == resumeOff) == 1 && resumeOptions.Count(x => x == ownedOption) == 1 &&
+                      resumeOptions.Count(x => x == "--start=42") == 1 && retryResume.UserResumeAt == 42,
+                    "RESUME POLICY: a retry still holds the user's explicit resume point and state authority");
+
+                string optionShapedItem = "--watch-later-dir=fixture-media-name";
+                var fixture = disabled with { Arguments = [.. disabled.Arguments.TakeWhile(x => x != "--"), "--", resumeOff, optionShapedItem] };
+                var legacyRetry = PlaybackService.CompatibilityRetryPlan(fixture, "config");
+                check(!legacyRetry.Arguments.TakeWhile(x => x != "--").Any(x => x == resumeOff || x == optionShapedItem) &&
+                      legacyRetry.Arguments.SkipWhile(x => x != "--").Skip(1).SequenceEqual([resumeOff, optionShapedItem]),
+                    "RESUME POLICY: source arguments are never read as the retry's watch-later policy");
+                if (only == "resume-policy") return;
+            }
             if (only is null or "stable-end")
             {
                 var stableService = new PlaybackService { NativeDolbyVision = null };

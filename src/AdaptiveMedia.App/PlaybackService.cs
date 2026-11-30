@@ -620,7 +620,7 @@ public sealed class PlaybackService
                 return new(false, run.ExitCode, WithResume(BuildStableFallbackPlan(plan), resumeAt));
             }
 
-            var retryPlan = WithResume(CarryUserResume(plan, new PlaybackPlan(retryOutcome.Plan.Executable!, retryOutcome.Plan.Arguments,
+            var retryPlan = WithResume(CarryWatchLaterChoice(plan, new PlaybackPlan(retryOutcome.Plan.Executable!, retryOutcome.Plan.Arguments,
                 plan.Requested, plan.Source, plan.Target, "Native Dolby Vision gpu-next (previous runtime)",
                 false, false, 1,
                 [retryOutcome.Plan.Explanation,
@@ -656,7 +656,7 @@ public sealed class PlaybackService
         var plan = PlaybackPlanBuilder.Build(stock.Executable, Path.Combine(AppContext.BaseDirectory, "mpv-config"),
             items, options, failed.Source, failed.Target, stock.Capabilities,
             "adaptive-media-" + Guid.NewGuid().ToString("N"), failed.BitstreamRequested, stock.StreamHelper);
-        return WithResume(CarryUserResume(failed, plan) with {
+        return WithResume(CarryWatchLaterChoice(failed, plan) with {
             Reasons = plan.Reasons.Insert(0, "The experimental Generated Motion runtime stopped; resuming once on the stock player with temporal blend smoothing.")
         }, resumeAt);
     }
@@ -701,7 +701,7 @@ public sealed class PlaybackService
         var plan = PlaybackPlanBuilder.Build(executable, Path.Combine(AppContext.BaseDirectory, "mpv-config"),
             items, options, failed.Source, target, new(false, false),
             "adaptive-media-" + Guid.NewGuid().ToString("N"));
-        return WithResume(CarryUserResume(failed, plan) with {
+        return WithResume(CarryWatchLaterChoice(failed, plan) with {
             Reasons = plan.Reasons.Insert(0, failure == PlaybackTransitionFailure.PowerTransition
                 ? "The player failed across a power transition; display capability was rechecked before a single compatibility resume."
                 : "The graphics device was lost; display capability was rechecked before a single compatibility resume.")
@@ -733,19 +733,23 @@ public sealed class PlaybackService
                 .Add("Resumed near " + PlaybackRecoveryText.Position(at) + " after automatic recovery.") };
     }
 
-    /// <summary>A startup fallback keeps the user's selected starting point. Once
-    /// playback has progressed, WithResume replaces it with that attempt's own
-    /// confirmed recovery point and labels the new origin accordingly.</summary>
-    private static PlaybackPlan CarryUserResume(PlaybackPlan original, PlaybackPlan replacement)
+    /// <summary>Keep the launcher's bookmark directory and explicit start choice on a
+    /// replacement player. WithResume can then set a confirmed recovery position.</summary>
+    private static PlaybackPlan CarryWatchLaterChoice(PlaybackPlan original, PlaybackPlan replacement)
     {
-        if (original.UserResumeAt is not double at) return replacement;
+        var originalOptions = original.Arguments.TakeWhile(x => x != "--").ToArray();
+        if (original.UserResumeAt is null && originalOptions.LastOrDefault(x =>
+                x.StartsWith("--resume-playback=", StringComparison.Ordinal)) != "--resume-playback=no")
+            return replacement;
+
         var args = replacement.Arguments.ToList();
         int split = args.IndexOf("--");
         if (split < 0) throw new InvalidOperationException("The replacement plan has no source boundary.");
         args.Insert(split++, "--resume-playback=no");
-        string? stateDir = original.Arguments.TakeWhile(x => x != "--")
-            .FirstOrDefault(x => x.StartsWith("--watch-later-dir=", StringComparison.Ordinal));
+        string? stateDir = originalOptions.LastOrDefault(x => x.StartsWith("--watch-later-dir=", StringComparison.Ordinal));
         if (stateDir is not null) args.Insert(split++, stateDir);
+        if (original.UserResumeAt is not double at) return replacement with { Arguments = [.. args] };
+
         args.Insert(split, PlaybackRecoveryText.StartArgument(at));
         return replacement with { Arguments = [.. args], UserResumeAt = at,
             Reasons = replacement.Reasons.Add("User chose Resume near " + PlaybackRecoveryText.Position(at) + ".") };
@@ -901,7 +905,7 @@ public sealed class PlaybackService
         var retry = PlaybackPlanBuilder.Build(failed.Executable, configDir, items, options, failed.Source, failed.Target,
             new(false, false), "adaptive-media-" + Guid.NewGuid().ToString("N"));
         // The truth chain explains a path from its plan, so the plan carries why it exists.
-        retry = CarryUserResume(failed, retry);
+        retry = CarryWatchLaterChoice(failed, retry);
         return retry with
         {
             BitstreamRequested = failed.BitstreamRequested,
@@ -919,7 +923,7 @@ public sealed class PlaybackService
         var stable = PlaybackPlanBuilder.Build(_nativeSelections[native.PipeName].StableExecutable, Path.Combine(AppContext.BaseDirectory, "mpv-config"), items,
             native.Requested, native.Source, native.Target, new(false, false),
             "adaptive-media-" + Guid.NewGuid().ToString("N"));
-        return CarryUserResume(native, stable) with { BitstreamRequested = native.BitstreamRequested };
+        return CarryWatchLaterChoice(native, stable) with { BitstreamRequested = native.BitstreamRequested };
     }
 
     private async Task<AttemptRun> RunOnceAsync(PlaybackPlan plan, double? stopAfterSeconds,
