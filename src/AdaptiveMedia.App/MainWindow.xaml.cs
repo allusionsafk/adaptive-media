@@ -18,6 +18,7 @@ public partial class MainWindow : Window
     private readonly BackendBridge _backend = new();
     private AppSettings _settings = SettingsStore.Load();
     private readonly string[] _startupItems;
+    private readonly bool _hostedPlayback;
     private readonly SemaphoreSlim _prepareGate = new(1, 1);
     private CancellationTokenSource? _previewCancellation;
     private string[] _pendingItems = [];
@@ -29,6 +30,7 @@ public partial class MainWindow : Window
     private bool _displayChanged;
     private long _generation;
     private bool _playing, _uiReady, _closed, _closeAfterPlayback;
+    private HostedPlaybackWindow? _hostedWindow;
     // The truth chain describes the last playback; it is shown only while the media on
     // screen is the media that playback was of.
     private bool _truthIsCurrent;
@@ -49,10 +51,18 @@ public partial class MainWindow : Window
         // details are only rebuilt while someone is looking at them.
         _truthRefresh.Tick += (_, _) => RefreshPlaybackState();
         _startupItems = startupItems.Where(x => !x.StartsWith("--", StringComparison.Ordinal)).ToArray();
+        _hostedPlayback = startupItems.Contains(HostedPlaybackTarget.LaunchSwitch, StringComparer.Ordinal);
         Loaded += MainWindow_Loaded;
         PreviewKeyDown += MainWindow_PreviewKeyDown;
         SystemEvents.DisplaySettingsChanged += DisplaySettingsChanged;
-        Closing += (_, e) => { if (_playing) { e.Cancel = true; _closeAfterPlayback = true; Hide(); } };
+        Closing += (_, e) =>
+        {
+            if (!_playing) return;
+            e.Cancel = true;
+            _closeAfterPlayback = true;
+            _hostedWindow?.RequestStop();
+            Hide();
+        };
         Closed += (_, _) => { _closed = true; _previewCancellation?.Cancel(); SystemEvents.DisplaySettingsChanged -= DisplaySettingsChanged; };
         foreach (var box in new Selector[] { ProfileBox, AutomaticGoalBox, AutomaticStrengthBox, AutomaticPerformanceBox,
                      EnhancedDetailBox, EnhancedMotionBox, EnhancedCleanupBox, EnhancedPerformanceBox, EnhancedFitBox })
@@ -373,7 +383,7 @@ public partial class MainWindow : Window
             AttentionCard.Visibility = Visibility.Collapsed;
             _truthRefresh.Start();
             RefreshPlaybackState();
-            int exitCode = await _backend.Playback.LaunchAsync(plan);
+            int exitCode = await LaunchPreparedAsync(plan);
             StatusText.Text = exitCode == 0 ? "Playback ended — ready to play again" : $"Playback ended with an error ({exitCode})";
             RuntimeText.Text = _backend.Playback.LastReport?.Summary is { } report
                 ? PlaybackPresentation.ActivityText(report, plan.Summary) : "Playback ended.";
@@ -406,6 +416,26 @@ public partial class MainWindow : Window
                 WindowState = WindowState.Normal;
                 Activate();
             }
+        }
+    }
+
+    private async Task<int> LaunchPreparedAsync(PlaybackPlan plan)
+    {
+        if (!_hostedPlayback || !HostedPlaybackTarget.CanHost(plan))
+            return await _backend.Playback.LaunchAsync(plan);
+        var window = _hostedWindow = new HostedPlaybackWindow(this);
+        try
+        {
+            var target = await window.OpenAsync();
+            if (target is not null) return await _backend.Playback.LaunchHostedAsync(plan, target);
+            window.Finish();
+            if (window.StopRequested) return 0;
+            return await _backend.Playback.LaunchAsync(plan);
+        }
+        finally
+        {
+            window.Finish();
+            _hostedWindow = null;
         }
     }
 
