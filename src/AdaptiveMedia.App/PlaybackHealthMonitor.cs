@@ -40,6 +40,8 @@ public sealed class PlaybackHealthMonitor
     private long _lastAnsweredEpoch;
     private bool _playlistPositionVerified;
     private (int Index, long EntryId)? _playlistItem;
+    private bool _runtimeQueueDiffers;
+    private (long Epoch, double Position)? _recoveryStopAnchor;
     internal IReadOnlyList<string>? ExpectedPlaylist { get; init; }
 
     public PlaybackHealthMonitor(long attemptId, string pipeName, string runtime, PlaybackHealthPolicy? policy = null)
@@ -61,19 +63,30 @@ public sealed class PlaybackHealthMonitor
 
     public bool RecoveryStop { get; private set; }
     public void MarkStopRequested() => StopRequested = true;
-    /// <summary>Record that DemiMedia is stopping this player to recover, before the
-    /// stop is attempted, so the exit it causes can never be read as a user stop.</summary>
-    public void MarkRecoveryStop() => RecoveryStop = true;
+    /// <summary>Save a proven single-file position before stopping our player.
+    /// The terminal loss of the playing flag during quit does not erase it.</summary>
+    internal bool TryMarkRecoveryStop()
+    {
+        lock (_gate)
+        {
+            if (ExpectedPlaylist?.Count != 1 || Snapshot().ResumePosition is not double position) return false;
+            RecoveryStop = true;
+            _recoveryStopAnchor = (_fileEpoch, position);
+            return true;
+        }
+    }
 
     public PlaybackHealthSnapshot Snapshot()
     {
         lock (_gate)
         {
-            var snapshot = _classifier.Snapshot();
-            if (ExpectedPlaylist is null) return snapshot;
+            var snapshot = _classifier.Snapshot() with { RuntimeQueueDiffers = _runtimeQueueDiffers };
+            if (ExpectedPlaylist is not { } expected) return snapshot;
+            if (_recoveryStopAnchor is { } anchor && anchor.Epoch == _fileEpoch)
+                return snapshot with { ResumePosition = anchor.Position };
             if (_playlistPositionVerified && _lastAnsweredEpoch == _fileEpoch && _playlistItem is { } item &&
                 snapshot.ResumePosition is not null)
-                return snapshot with { ResumePlaylistIndex = item.Index };
+                return snapshot with { ResumePlaylistIndex = expected.Count > 1 ? item.Index : null };
             return snapshot with { ResumePosition = null };
         }
     }
@@ -144,9 +157,15 @@ public sealed class PlaybackHealthMonitor
                 break;
             case "property-change" when ExpectedPlaylist is { } expected && message.TryGetProperty("name", out var property) &&
                 property.ValueKind == JsonValueKind.String && property.GetString() == "playlist":
-                var item = message.TryGetProperty("data", out var data) ? MatchPlaylist(data, expected) : null;
+                message.TryGetProperty("data", out var data);
+                bool matches = TryMatchPlaylist(data, expected, out var item);
                 lock (_gate)
                 {
+                    // An empty notification before load is not evidence of an
+                    // expanded queue. An observed different queue is evidence.
+                    if (matches) _runtimeQueueDiffers = false;
+                    else if (data.ValueKind == JsonValueKind.Array && data.GetArrayLength() > 0) _runtimeQueueDiffers = true;
+                    if (matches && item is null && RecoveryStop) break;
                     if (_playlistItem == item) break;
                     _playlistItem = item;
                     _fileEpoch++;
@@ -155,21 +174,29 @@ public sealed class PlaybackHealthMonitor
         }
     }
 
-    private static (int Index, long EntryId)? MatchPlaylist(JsonElement value, IReadOnlyList<string> expected)
+    private static bool TryMatchPlaylist(JsonElement value, IReadOnlyList<string> expected, out (int Index, long EntryId)? playing)
     {
-        if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() != expected.Count) return null;
-        (int, long)? playing = null;
+        playing = null;
+        if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() != expected.Count) return false;
         for (int i = 0; i < expected.Count; i++)
         {
             var item = value[i];
             if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("filename", out var file) ||
-                file.ValueKind != JsonValueKind.String || file.GetString() != expected[i]) return null;
+                file.ValueKind != JsonValueKind.String || file.GetString() != expected[i])
+            {
+                playing = null;
+                return false;
+            }
             if (!item.TryGetProperty("playing", out var active) || active.ValueKind != JsonValueKind.True) continue;
             if (playing is not null || !item.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.Number ||
-                !id.TryGetInt64(out long entry) || entry < 0) return null;
+                !id.TryGetInt64(out long entry) || entry < 0)
+            {
+                playing = null;
+                return false;
+            }
             playing = (i, entry);
         }
-        return playing;
+        return true;
     }
 
     public async Task RunAsync(Task startupMonitorConnected, Stopwatch clock, CancellationToken token)
