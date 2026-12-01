@@ -190,6 +190,7 @@ public sealed record PlaybackHealthSnapshot
     /// duration. Null when no progress was ever confirmed.</summary>
     public double? ResumePosition { get; init; }
     public int? ResumePlaylistIndex { get; init; }
+    internal bool RuntimeQueueDiffers { get; init; }
     public IReadOnlyList<PlaybackHealthTransition> Transitions { get; init; } = [];
     public bool IsTerminal => PlaybackHealthClassifier.IsTerminal(State);
 }

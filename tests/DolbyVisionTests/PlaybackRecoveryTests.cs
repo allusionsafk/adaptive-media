@@ -40,6 +40,9 @@ internal static class PlaybackRecoveryTests
         bool shortSession = mode is "short-eof" or "short-quit" or "playlist-transition";
         bool playlistStall = mode == "playlist-stall";
         bool playlistFailure = mode is "playlist-known" or "playlist-unknown" or "playlist-changed" or "playlist-straddled";
+        bool singlePathFailure = mode is "opaque-expanded" or "opaque-replaced" or "opaque-unknown" or "opaque-direct";
+        int activeIndex = playlistFailure || mode == "opaque-expanded" ? 1 : 0;
+        bool activeIndexKnown = mode is not ("playlist-unknown" or "opaque-unknown" or "playlist-stall");
         string? startArgument = args.TakeWhile(x => x != "--").FirstOrDefault(x => x.StartsWith("--start="))?[8..];
         File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "launches.txt"), mode + (startArgument is null ? "" : "|start=" + startArgument) + "\n");
         if (mode == "fail") return 1;
@@ -64,7 +67,7 @@ internal static class PlaybackRecoveryTests
                 await Task.Delay(1500);
                 File.AppendAllText(log, "Dolby Vision Profile 7 splitter: BL stream 0, virtual EL stream 1 (dependent_track)\n[vd] Opening decoder hevc\n[vd] Opening decoder hevc\n[vd] Selected decoder: hevc\n[vf] [el_pair]\nsh_dovi_compose_nlq\n[vd] Using hardware decoding (d3d11va).\n");
             });
-        bool progresses = playlistFailure || playlistStall || mode is "play" or "late-compose" or "pause" or "freeze" or "stall" or "crash-late" or "freeze-crash" or "gpu-lost-late" or "power-fail-late" or "stop-fault" or "eof-fault";
+        bool progresses = playlistFailure || playlistStall || singlePathFailure || mode is "play" or "late-compose" or "pause" or "freeze" or "stall" or "crash-late" or "freeze-crash" or "gpu-lost-late" or "power-fail-late" or "stop-fault" or "eof-fault";
         double from = double.TryParse(startArgument, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsed) ? parsed : 0;
         var gate = new object();
         Stopwatch? playing = null;
@@ -95,11 +98,17 @@ internal static class PlaybackRecoveryTests
                     using var message = JsonDocument.Parse(line);
                     var command = message.RootElement.GetProperty("command");
                     string name = command[0].GetString()!;
-                    if (playlistFailure && name == "observe_property" && command[2].GetString() == "playlist")
+                    if (name == "observe_property" && command[2].GetString() == "playlist")
                     {
                         int subscription = command[1].GetInt32();
-                        var entries = args.SkipWhile(x => x != "--").Skip(1).Select((filename, index) =>
-                            new { filename, id = index + 1, playing = index == 1 && mode != "playlist-unknown" }).ToArray();
+                        string[] queue = mode switch
+                        {
+                            "opaque-expanded" => ["first-expansion.mkv", "second-expansion.mkv"],
+                            "opaque-replaced" => ["replacement.mkv"],
+                            _ => args.SkipWhile(x => x != "--").Skip(1).ToArray(),
+                        };
+                        var entries = queue.Select((filename, index) =>
+                            new { filename, id = index + 1, playing = activeIndexKnown && index == activeIndex }).ToArray();
                         await writer.WriteLineAsync(JsonSerializer.Serialize(new { @event = "property-change", id = subscription,
                             name = "playlist", data = entries }));
                         if (mode == "playlist-changed")
@@ -122,9 +131,10 @@ internal static class PlaybackRecoveryTests
                         "hwdec-current" when mode == "play" => "no",
                         "gpu-api" => "d3d11",
                         "gpu-context" => "d3d11",
-                        "playlist-playing-pos" when playlistFailure && mode != "playlist-unknown" =>
-                            mode == "playlist-straddled" && ++playingPositionReads % 2 == 0 ? 0 : 1,
-                        "playlist/1/id" when playlistFailure => 2,
+                        "playlist-playing-pos" when activeIndexKnown =>
+                            mode == "playlist-straddled" && ++playingPositionReads % 2 == 0 ? 0 : activeIndex,
+                        "playlist/0/id" => 1,
+                        "playlist/1/id" => 2,
                         "time-pos" when shortSession => 0.25,
                         "duration" when shortSession => 2.0,
                         "time-pos" when progresses => Position(),
@@ -196,13 +206,13 @@ internal static class PlaybackRecoveryTests
                 await Task.Delay(400);
                 Environment.Exit(unchecked((int)0xC0000005));
             });
-        if (playlistFailure || mode is "crash-late" or "freeze-crash" or "gpu-lost-late" or "power-fail-late")
+        if (playlistFailure || singlePathFailure || mode is "crash-late" or "freeze-crash" or "gpu-lost-late" or "power-fail-late")
             _ = Task.Run(async () =>
             {
                 while (Elapsed() < (mode == "freeze-crash" ? 1.6 : 1.2)) await Task.Delay(20);
-                if (playlistFailure || mode is "gpu-lost-late" or "power-fail-late")
+                if (playlistFailure || singlePathFailure || mode is "gpu-lost-late" or "power-fail-late")
                 {
-                    if (playlistFailure || mode == "gpu-lost-late") Console.Error.WriteLine("vkQueueSubmit failed: DXGI_ERROR_DEVICE_REMOVED (0x887A0005)");
+                    if (mode != "power-fail-late") Console.Error.WriteLine("vkQueueSubmit failed: DXGI_ERROR_DEVICE_REMOVED (0x887A0005)");
                     File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "behavior.txt"), "play");
                 }
                 Environment.Exit(unchecked((int)0xC0000005));
@@ -342,7 +352,7 @@ internal static class PlaybackRecoveryTests
                             "PLAYLIST RECOVERY: compatibility retry resumes the second observed item and preserves the queue");
                     }
                     else check(exitCode != 0 && report.Attempts.Count == 1 && report.Recovery.All(x => x.LaunchedAttempt is null) &&
-                               report.FallbackHistory.Any(x => x.Contains("active playlist item")),
+                               report.FallbackHistory.Any(x => x.Contains("could not be verified")),
                         $"PLAYLIST RECOVERY: explain and skip recovery when the playlist is {mode[9..]}");
                 }
                 // This player stalls across an observed power transition, then
@@ -365,6 +375,32 @@ internal static class PlaybackRecoveryTests
                     $"(exit {stalledExit}, state {stalledHealth?.State}, worst {stalledHealth?.WorstCondition})");
                 File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), "base");
                 if (only == "playlist-recovery") return;
+            }
+            if (only is null or "opaque-recovery")
+            {
+                string manifest = Path.Combine(root, "expanded.m3u");
+                File.WriteAllText(manifest, "#EXTM3U\nfirst-expansion.mkv\nsecond-expansion.mkv\n");
+                var stableService = new PlaybackService { NativeDolbyVision = null, HealthPolicy = FastHealth };
+                foreach (string mode in new[] { "opaque-expanded", "opaque-replaced", "opaque-unknown", "opaque-direct" })
+                {
+                    File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), mode);
+                    string source = mode is "opaque-expanded" or "opaque-replaced" ? manifest : media;
+                    var request = await stableService.PrepareAsync([source], new("Reference", "Off", "Off", false, false),
+                        new SystemSummary { MpvPath = stableExe }, new AppSettings { AutoHdrSwitch = false }, new(1280, 720));
+                    int result = await stableService.LaunchAsync(request, 2);
+                    var report = stableService.LastReport!;
+                    if (mode == "opaque-direct")
+                        check(result == 0 && report.Attempts.Count == 2 && report.Attempts[1].RecoveryResumeAt > 0 &&
+                              report.Attempts[1].Arguments.TakeWhile(x => x != "--").Any(x => x.StartsWith("--start=")) &&
+                              report.Attempts[1].RecoveryPlaylistIndex is null,
+                            "OPAQUE RECOVERY: a verified direct source still resumes normally");
+                    else
+                        check(result != 0 && report.Attempts.Count == 1 && report.Recovery.All(x => x.LaunchedAttempt is null) &&
+                              report.FallbackHistory.Any(x => x.Contains("could not be verified")),
+                            $"OPAQUE RECOVERY: recovery preserves the failed attempt when the runtime source is {mode[7..]}");
+                }
+                File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), "base");
+                if (only == "opaque-recovery") return;
             }
             void Mode(NativeDvRuntimeDescriptor d, string mode) => File.WriteAllText(Path.Combine(storeRoot, d.VersionId, "behavior.txt"), mode);
             if (only is null or "validation")

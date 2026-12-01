@@ -353,12 +353,17 @@ public sealed class PlaybackService
 
         var stableRun = await RunOnceAsync(plan, stopAfterSeconds, gate, PlaybackAttemptKind.Stable);
         int code = stableRun.ExitCode;
-        if (plan.Renderer != "Compatibility D3D11" && ShouldRecoverTransition(stableRun))
+        if (code != 0 && stableRun.Health?.RuntimeQueueDiffers == true)
         {
-            if (IsPlaylist(plan) && stableRun.Health?.ResumePlaylistIndex is null)
+            ReportStableHardFailure(stableRun);
+            Announce(UnverifiedRecoveryMessage);
+        }
+        else if (plan.Renderer != "Compatibility D3D11" && ShouldRecoverTransition(stableRun))
+        {
+            if (stableRun.Health?.ResumePosition is null)
             {
                 ReportStableHardFailure(stableRun);
-                Announce("Automatic recovery was skipped because the active playlist item or its resume position could not be verified.");
+                Announce(UnverifiedRecoveryMessage);
             }
             else
             {
@@ -370,6 +375,12 @@ public sealed class PlaybackService
                 code = compatibleRun.ExitCode;
                 ReportStableHardFailure(compatibleRun);
             }
+        }
+        else if (plan.Renderer == GeneratedMotionPolicy.Renderer && ShouldRecoverGeneratedMotion(stableRun) &&
+                 stableRun.Health is { PlaybackProgressed: true, ResumePosition: null })
+        {
+            ReportStableHardFailure(stableRun);
+            Announce(UnverifiedRecoveryMessage);
         }
         else if (plan.Renderer == GeneratedMotionPolicy.Renderer && ShouldRecoverGeneratedMotion(stableRun) &&
                  _generatedMotionStock.TryGetValue(plan.PipeName, out var stock))
@@ -392,7 +403,7 @@ public sealed class PlaybackService
         // played and then failed is a hard playback failure of the stable player,
         // which V1 reports rather than relaunching from the beginning.
         if (code != 0 && plan.Renderer == "RTX D3D11" && stableRun.Health?.PlaybackProgressed != true &&
-            !ShouldRecoverTransition(stableRun))
+            stableRun.Health?.RuntimeQueueDiffers != true && !ShouldRecoverTransition(stableRun))
         {
             const string reason = "The player stopped before useful playback. Retrying once with compatibility video and PCM audio; the cause is unconfirmed.";
             LastReport.FallbackHistory.Add(reason); StatusChanged?.Invoke(reason);
@@ -507,6 +518,13 @@ public sealed class PlaybackService
                 ExitCode = run.ExitCode,
                 Lifetime = run.Lifetime,
             });
+            if ((run.ExitCode != 0 && run.Health?.RuntimeQueueDiffers == true) ||
+                ((ShouldRecoverTransition(run) || run.RecoveryTrigger is not null) && run.Health?.ResumePosition is null))
+            {
+                LastNativePlaybackStatus = NativeDvPlaybackStatus.HealthUnknown;
+                Announce(UnverifiedRecoveryMessage);
+                return new(true, run.ExitCode, null);
+            }
             if (ShouldRecoverTransition(run))
             {
                 // A lost device or sleep transition is not evidence that this
@@ -675,8 +693,8 @@ public sealed class PlaybackService
         (run.ExitCode != 0 || run.RecoveryTrigger is not null) &&
         run.Health?.State is not (SustainedPlaybackHealth.UserStopped or SustainedPlaybackHealth.EndedNormally);
 
-    private static bool IsPlaylist(PlaybackPlan plan) =>
-        plan.Arguments.SkipWhile(x => x != "--").Skip(1).Skip(1).Any();
+    private const string UnverifiedRecoveryMessage =
+        "Automatic recovery was skipped because the active media item or its resume position could not be verified.";
 
     private void RecordTransitionRecovery(AttemptRun run,
         PlaybackAttemptKind failedKind = PlaybackAttemptKind.Stable, string failedRuntime = "stable player")
@@ -965,7 +983,7 @@ public sealed class PlaybackService
             ? "native generation " + (owner.GenerationId ?? "unknown") : "stable player";
         var health = new PlaybackHealthMonitor(Interlocked.Increment(ref _healthAttempts), plan.PipeName, runtime, HealthPolicy)
         {
-            ExpectedPlaylist = IsPlaylist(plan) ? plan.Arguments.SkipWhile(x => x != "--").Skip(1).ToArray() : null,
+            ExpectedPlaylist = plan.Arguments.SkipWhile(x => x != "--").Skip(1).ToArray(),
         };
         gate.Activate(health.AttemptId);
         health.Transitioned += transition => ReportHealth(plan, health, transition);
@@ -1037,17 +1055,16 @@ public sealed class PlaybackService
         // only after the player exits, with evidence from the final item.
         SustainedPlaybackHealth? claimed = null;
         Task recoveryStop = Task.CompletedTask;
-        if (health.ExpectedPlaylist is null && (kind != PlaybackAttemptKind.Stable || plan.Renderer != "Compatibility D3D11"))
+        if (health.ExpectedPlaylist.Count == 1 && (kind != PlaybackAttemptKind.Stable || plan.Renderer != "Compatibility D3D11"))
             health.Transitioned += transition =>
             {
                 if (transition.To is not (SustainedPlaybackHealth.Stalled or SustainedPlaybackHealth.Frozen) ||
-                    !PlaybackRecoveryPolicy.IsTrigger(transition.To, health.Snapshot().PlaybackProgressed) ||
+                    health.Snapshot() is not { PlaybackProgressed: true, ResumePosition: not null } ||
                     (kind == PlaybackAttemptKind.Stable &&
                      transitionObserver.ClassifyFailure(null) == PlaybackTransitionFailure.None) ||
-                    !gate.TryClaim(health.AttemptId))
+                    !gate.TryClaim(health.AttemptId) || !health.TryMarkRecoveryStop())
                     return;
                 claimed = transition.To;
-                health.MarkRecoveryStop();
                 DiagnosticsStore.Event("warning", "playback-recovery",
                     $"Stopping attempt {health.AttemptId} ({health.Runtime}) to recover from {transition.To}.");
                 StatusChanged?.Invoke(plan.Summary + "\n" + PlaybackHealthText.Describe(transition.To) + "\nRecovering playback…");
