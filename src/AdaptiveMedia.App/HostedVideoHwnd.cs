@@ -48,13 +48,22 @@ internal sealed class HostedVideoHwnd : HwndHost
     [StructLayout(LayoutKind.Sequential)]
     private struct MonitorInfo { internal uint Size; internal Rect Screen, Work; internal uint Flags; }
 
-    internal static Rect ScreenBounds(nint window)
+    internal static bool PlaceFullscreen(nint window)
     {
         var info = new MonitorInfo { Size = (uint)Marshal.SizeOf<MonitorInfo>() };
-        if (!GetMonitorInfo(MonitorFromWindow(window, 2), ref info)) throw new Win32Exception();
-        return info.Screen;
+        const uint nearestMonitor = 2;
+        const uint keepZOrderAndActivation = 0x0014;
+        if (!GetMonitorInfo(MonitorFromWindow(window, nearestMonitor), ref info)) return false;
+        var screen = info.Screen;
+        // Both calls use virtual-desktop pixels for this per-monitor-aware top-level
+        // HWND. Scaling the virtual origin with the current monitor's DPI can shift
+        // the window onto another monitor with a different scale.
+        return SetWindowPos(window, 0, screen.Left, screen.Top, screen.Right - screen.Left,
+            screen.Bottom - screen.Top, keepZOrderAndActivation);
     }
 
     [DllImport("user32")] private static extern nint MonitorFromWindow(nint window, uint flags);
     [DllImport("user32", EntryPoint = "GetMonitorInfoW")] private static extern bool GetMonitorInfo(nint monitor, ref MonitorInfo info);
+    [DllImport("user32")] private static extern bool SetWindowPos(nint window, nint insertAfter, int x, int y,
+        int width, int height, uint flags);
 }

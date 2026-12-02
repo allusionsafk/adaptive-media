@@ -22,6 +22,7 @@ internal sealed class HostedPlaybackWindow : Window
     private HostedPlaybackTarget? _target;
     private bool _stop, _allowClose, _commandInProgress;
     private Rect? _normal;
+    private IInputElement? _windowedFocus;
     private WindowState _returnState;
 
     internal HostedPlaybackWindow(Window owner)
@@ -141,6 +142,11 @@ internal sealed class HostedPlaybackWindow : Window
 
     private async void HandleKeys(object sender, KeyEventArgs e)
     {
+        if (e.IsRepeat && (e.Key is Key.F11 or Key.Escape || e.Key == Key.Space && Keyboard.FocusedElement is not Button))
+        {
+            e.Handled = true;
+            return;
+        }
         if (e.Key == Key.F11 && !_stop) ToggleFullscreen();
         else if (e.Key == Key.Escape && _normal is not null) ToggleFullscreen();
         else if (e.Key == Key.Escape) RequestStop();
@@ -155,22 +161,13 @@ internal sealed class HostedPlaybackWindow : Window
 
     private void ToggleFullscreen()
     {
-        if (_normal is { } normal)
+        if (_normal is not null)
         {
-            WindowStyle = WindowStyle.SingleBorderWindow;
-            ResizeMode = ResizeMode.CanResize;
-            (Left, Top, Width, Height) = (normal.Left, normal.Top, normal.Width, normal.Height);
-            WindowState = _returnState;
-            _toolbar.Visibility = Visibility.Visible;
-            _normal = null;
-            if (IsActive) _fullscreen.Focus();
+            RestoreWindowed();
             return;
         }
 
-        var screen = HostedVideoHwnd.ScreenBounds(new WindowInteropHelper(this).Handle);
-        var scale = PresentationSource.FromVisual(this)!.CompositionTarget.TransformFromDevice;
-        var origin = scale.Transform(new Point(screen.Left, screen.Top));
-        var edge = scale.Transform(new Point(screen.Right, screen.Bottom));
+        _windowedFocus = FocusManager.GetFocusedElement(this);
         _returnState = WindowState;
         if (_returnState != WindowState.Normal) WindowState = WindowState.Normal;
         _normal = new(Left, Top, Width, Height);
@@ -178,6 +175,26 @@ internal sealed class HostedPlaybackWindow : Window
         ResizeMode = ResizeMode.NoResize;
         if (IsActive) _layout.Focus();
         _toolbar.Visibility = Visibility.Collapsed;
-        (Left, Top, Width, Height) = (origin.X, origin.Y, edge.X - origin.X, edge.Y - origin.Y);
+        if (!HostedVideoHwnd.PlaceFullscreen(new WindowInteropHelper(this).Handle))
+        {
+            RestoreWindowed();
+            _status.Visibility = Visibility.Visible;
+            _status.Text = "Fullscreen is unavailable on this display.";
+        }
+    }
+
+    private void RestoreWindowed()
+    {
+        if (_normal is not { } normal) return;
+        WindowStyle = WindowStyle.SingleBorderWindow;
+        ResizeMode = ResizeMode.CanResize;
+        (Left, Top, Width, Height) = (normal.Left, normal.Top, normal.Width, normal.Height);
+        WindowState = _returnState;
+        _toolbar.Visibility = Visibility.Visible;
+        _normal = null;
+        var focus = _windowedFocus ?? _fullscreen;
+        _windowedFocus = null;
+        FocusManager.SetFocusedElement(this, focus);
+        if (IsActive) Keyboard.Focus(focus);
     }
 }
