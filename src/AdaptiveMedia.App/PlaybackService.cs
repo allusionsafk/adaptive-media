@@ -376,10 +376,10 @@ public sealed class PlaybackService
                 stableRun = await RunOnceAsync(plan, stopAfterSeconds, gate, PlaybackAttemptKind.Stable, launchOwner: launchOwner);
             }
         }
-        int code = stableRun.ExitCode;
-        if (launchOwner?.StopRequested.IsCompleted == true)
-            code = 0;
-        else if (plan.Renderer != "Compatibility D3D11" && ShouldRecoverTransition(stableRun))
+        bool mayRecover = launchOwner?.StopRequested.IsCompleted != true;
+        int code = !mayRecover && stableRun.Health?.State == SustainedPlaybackHealth.UserStopped
+            ? 0 : stableRun.ExitCode;
+        if (mayRecover && plan.Renderer != "Compatibility D3D11" && ShouldRecoverTransition(stableRun))
         {
             var fallback = TransitionFallbackPlan(plan, plan.Executable, stableRun.TransitionFailure,
                 stableRun.Health?.ResumePosition);
@@ -389,7 +389,7 @@ public sealed class PlaybackService
             code = compatibleRun.ExitCode;
             ReportStableHardFailure(compatibleRun);
         }
-        else if (plan.Renderer == GeneratedMotionPolicy.Renderer && ShouldRecoverGeneratedMotion(stableRun) &&
+        else if (mayRecover && plan.Renderer == GeneratedMotionPolicy.Renderer && ShouldRecoverGeneratedMotion(stableRun) &&
                  _generatedMotionStock.TryGetValue(plan.PipeName, out var stock))
         {
             // The experimental runtime is never the only way to finish the film.
@@ -409,7 +409,7 @@ public sealed class PlaybackService
         // The compatibility retry is for a player that never got going. One that
         // played and then failed is a hard playback failure of the stable player,
         // which V1 reports rather than relaunching from the beginning.
-        if (code != 0 && plan.Renderer == "RTX D3D11" && stableRun.Health?.PlaybackProgressed != true &&
+        if (mayRecover && code != 0 && plan.Renderer == "RTX D3D11" && stableRun.Health?.PlaybackProgressed != true &&
             !ShouldRecoverTransition(stableRun))
         {
             const string reason = "The player stopped before useful playback. Retrying once with compatibility video and PCM audio; the cause is unconfirmed.";
@@ -1068,8 +1068,10 @@ public sealed class PlaybackService
         using var listenerStop = new CancellationTokenSource();
         Task endListener = health.ListenForFileEventsAsync(listenerStop.Token);
         Task sampling = health.RunAsync(connected.Task, clock, cancellation.Token);
-        Task hostedWindow = hosted is null ? Task.CompletedTask :
-            WatchHostedWindowAsync(hosted, process, plan.PipeName, health, cancellation.Token);
+        // A separate fallback has no window to attach, but still belongs to this
+        // hosted session and has its own process and pipe to stop.
+        Task hostedSession = launchOwner is null ? Task.CompletedTask :
+            WatchHostedSessionAsync(launchOwner, hosted is not null, process, plan.PipeName, health, cancellation.Token);
         await process.WaitForExitAsync();
         DiagnosticsStore.Event("info", "player-exited", "Player process exited.");
         cancellation.Cancel();
@@ -1080,10 +1082,9 @@ public sealed class PlaybackService
         else listenerStop.Cancel();
         await endListener;
         await recoveryStop;
-        await hostedWindow;
-        if (hosted?.StopRequested.IsCompleted == true) health.MarkStopRequested();
+        await hostedSession;
         int exitCode = process.ExitCode;
-        if (hosted?.AttachTimedOut == true && !hosted.StopRequested.IsCompleted && exitCode == 0) exitCode = -1;
+        if (hosted?.AttachTimedOut == true && exitCode == 0) exitCode = -1;
         // The experimental runtime may fault inside vendor teardown after the film has
         // ended or after DemiMedia asked it to stop. That is a completed stop, not a
         // failed playback; a fault while it is still playing is never contained.
@@ -1114,26 +1115,28 @@ public sealed class PlaybackService
                 : PlaybackTransitionFailure.None);
     }
 
-    private async Task WatchHostedWindowAsync(HostedPlaybackTarget hosted, Process process, string pipe,
+    private async Task WatchHostedSessionAsync(HostedPlaybackTarget owner, bool attach, Process process, string pipe,
         PlaybackHealthMonitor health, CancellationToken cancellation)
     {
         try
         {
             var clock = Stopwatch.StartNew();
-            while (!hosted.StopRequested.IsCompleted)
+            while (attach && !owner.StopRequested.IsCompleted)
             {
                 cancellation.ThrowIfCancellationRequested();
-                if (hosted.TryAttach(process.Id) || hosted.StopRequested.IsCompleted) break;
+                if (owner.TryAttach(process.Id) || owner.StopRequested.IsCompleted) break;
                 if (clock.Elapsed >= TimeSpan.FromSeconds(5))
                 {
-                    hosted.NoteTimeout();
+                    if (process.HasExited) return;
+                    owner.NoteTimeout();
                     health.MarkRecoveryStop();
                     await StopOwnedPlayerAsync(process, pipe, graceful: true);
                     return;
                 }
-                await Task.WhenAny(hosted.StopRequested, Task.Delay(75, cancellation));
+                await Task.WhenAny(owner.StopRequested, Task.Delay(75, cancellation));
             }
-            await hosted.StopRequested.WaitAsync(cancellation);
+            await owner.StopRequested.WaitAsync(cancellation);
+            if (process.HasExited) return;
             health.MarkStopRequested();
             await StopOwnedPlayerAsync(process, pipe, graceful: true, userStop: true);
         }

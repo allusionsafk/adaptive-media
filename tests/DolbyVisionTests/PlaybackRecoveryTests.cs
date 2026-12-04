@@ -361,6 +361,28 @@ internal static class PlaybackRecoveryTests
                 finally { single.RequestStop(); await firstLaunch; }
 
                 File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), "host-fail");
+                int beforeRunningFallback = LaunchCount();
+                var runningFallback = new HostedPlaybackTarget(123, (_, _) => false, () => Task.CompletedTask);
+                var running = hostedService.LaunchHostedAsync(eligible, runningFallback);
+                await using (var fallbackPeer = new MpvIpc(eligible.PipeName))
+                {
+                    using var connect = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    await fallbackPeer.ConnectAsync(connect.Token);
+                    runningFallback.RequestStop();
+                    // A red run must also close its own fake peer before exiting.
+                    bool stopped = await Task.WhenAny(running, Task.Delay(TimeSpan.FromSeconds(4))) == running;
+                    if (!stopped)
+                    {
+                        using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                        await fallbackPeer.CommandAsync(["quit"], cleanup.Token);
+                    }
+                    check(await running.WaitAsync(TimeSpan.FromSeconds(4)) == 0 && stopped &&
+                          LaunchCount() == beforeRunningFallback + 2 &&
+                          hostedService.LastPlaybackHealth?.State == SustainedPlaybackHealth.UserStopped,
+                        "HOSTED: the target's Stop reaps its running separate fallback without a third start");
+                }
+
+                int beforeRelease = LaunchCount();
                 HostedPlaybackTarget releasing = null!;
                 int releases = 0;
                 releasing = new(123, (_, _) => false, async () =>
@@ -369,9 +391,10 @@ internal static class PlaybackRecoveryTests
                     releasing.RequestStop();
                     await Task.Yield();
                 });
-                check(await hostedService.LaunchHostedAsync(eligible, releasing, 0) == 0 &&
-                      releases == 1 && LaunchCount() == beforeCancel + 3,
-                    "HOSTED: late completion of cancelled window release cannot launch the fallback");
+                check(await hostedService.LaunchHostedAsync(eligible, releasing, 0) == 1 &&
+                      releases == 1 && LaunchCount() == beforeRelease + 1 &&
+                      hostedService.LastPlaybackHealth?.State == SustainedPlaybackHealth.RuntimeFailure,
+                    "HOSTED: late Stop vetoes fallback without hiding the prior hosted failure");
 
                 var beforeFallback = new HostedPlaybackTarget(123, (_, _) => false, () => Task.CompletedTask);
                 void StopAtFallback(string status)
@@ -381,7 +404,7 @@ internal static class PlaybackRecoveryTests
                 hostedService.StatusChanged += StopAtFallback;
                 try
                 {
-                    check(await hostedService.LaunchHostedAsync(eligible, beforeFallback, 0) == 0 && LaunchCount() == beforeCancel + 4,
+                    check(await hostedService.LaunchHostedAsync(eligible, beforeFallback, 0) == 0 && LaunchCount() == beforeRelease + 2,
                         "HOSTED: Stop after fallback selection still prevents separate process creation");
                 }
                 finally { hostedService.StatusChanged -= StopAtFallback; }
