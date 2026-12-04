@@ -305,10 +305,11 @@ public sealed class PlaybackService
         LaunchCoreAsync(plan, null, stopAfterSeconds);
 
     internal Task<int> LaunchHostedAsync(PlaybackPlan plan, HostedPlaybackTarget hosted, double? stopAfterSeconds = null) =>
-        LaunchCoreAsync(plan, hosted, stopAfterSeconds);
+        hosted.TryClaimLaunch() ? LaunchCoreAsync(plan, hosted, stopAfterSeconds) : Task.FromResult(0);
 
     private async Task<int> LaunchCoreAsync(PlaybackPlan plan, HostedPlaybackTarget? hosted, double? stopAfterSeconds)
     {
+        var launchOwner = hosted;
         if (hosted is not null && !HostedPlaybackTarget.CanHost(plan))
         {
             await hosted.ReleaseWindowAsync();
@@ -364,7 +365,7 @@ public sealed class PlaybackService
 
         var first = hosted is null ? plan : hosted.CreatePlan(plan);
         LastReport.Plan = first;
-        var stableRun = await RunOnceAsync(first, stopAfterSeconds, gate, PlaybackAttemptKind.Stable, hosted);
+        var stableRun = await RunOnceAsync(first, stopAfterSeconds, gate, PlaybackAttemptKind.Stable, hosted, launchOwner);
         if (hosted is not null && hosted.CanFallback(stableRun.ExitCode, stableRun.Health))
         {
             await hosted.ReleaseWindowAsync();
@@ -372,11 +373,13 @@ public sealed class PlaybackService
             {
                 Announce("Hosted video could not start. Opening the same playback plan in the separate player.");
                 LastReport.Plan = plan;
-                stableRun = await RunOnceAsync(plan, stopAfterSeconds, gate, PlaybackAttemptKind.Stable);
+                stableRun = await RunOnceAsync(plan, stopAfterSeconds, gate, PlaybackAttemptKind.Stable, launchOwner: launchOwner);
             }
         }
         int code = stableRun.ExitCode;
-        if (plan.Renderer != "Compatibility D3D11" && ShouldRecoverTransition(stableRun))
+        if (launchOwner?.StopRequested.IsCompleted == true)
+            code = 0;
+        else if (plan.Renderer != "Compatibility D3D11" && ShouldRecoverTransition(stableRun))
         {
             var fallback = TransitionFallbackPlan(plan, plan.Executable, stableRun.TransitionFailure,
                 stableRun.Health?.ResumePosition);
@@ -948,7 +951,8 @@ public sealed class PlaybackService
     }
 
     private async Task<AttemptRun> RunOnceAsync(PlaybackPlan plan, double? stopAfterSeconds,
-        PlaybackRecoveryGate gate, PlaybackAttemptKind kind, HostedPlaybackTarget? hosted = null)
+        PlaybackRecoveryGate gate, PlaybackAttemptKind kind, HostedPlaybackTarget? hosted = null,
+        HostedPlaybackTarget? launchOwner = null)
     {
         LastReport!.Attempts.Add(plan);
         LastReport.Observed.Clear();
@@ -994,7 +998,16 @@ public sealed class PlaybackService
         Process? started;
         try
         {
-            started = Process.Start(NativeProcess.StartInfo(plan.Executable, plan.Arguments));
+            var startInfo = NativeProcess.StartInfo(plan.Executable, plan.Arguments);
+            if (launchOwner is null) started = Process.Start(startInfo);
+            else if (!launchOwner.TryStartProcess(() => Process.Start(startInfo), out started))
+            {
+                health.MarkStopRequested();
+                EndHealth(health, clock, false, 0);
+                evidence.Finish(health.Snapshot());
+                gate.Retire(health.AttemptId);
+                return new(0, false, clock.Elapsed, null, health.Snapshot());
+            }
         }
         catch (Exception ex) when ((isNative || hosted is not null) &&
             ex is System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException)
@@ -1068,6 +1081,7 @@ public sealed class PlaybackService
         await endListener;
         await recoveryStop;
         await hostedWindow;
+        if (hosted?.StopRequested.IsCompleted == true) health.MarkStopRequested();
         int exitCode = process.ExitCode;
         if (hosted?.AttachTimedOut == true && !hosted.StopRequested.IsCompleted && exitCode == 0) exitCode = -1;
         // The experimental runtime may fault inside vendor teardown after the film has
@@ -1106,9 +1120,10 @@ public sealed class PlaybackService
         try
         {
             var clock = Stopwatch.StartNew();
-            while (!hosted.StopRequested.IsCompleted && !hosted.TryAttach(process.Id))
+            while (!hosted.StopRequested.IsCompleted)
             {
                 cancellation.ThrowIfCancellationRequested();
+                if (hosted.TryAttach(process.Id) || hosted.StopRequested.IsCompleted) break;
                 if (clock.Elapsed >= TimeSpan.FromSeconds(5))
                 {
                     hosted.NoteTimeout();

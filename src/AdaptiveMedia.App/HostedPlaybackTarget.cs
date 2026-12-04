@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.Globalization;
 
 namespace AdaptiveMedia;
@@ -10,6 +11,8 @@ internal sealed class HostedPlaybackTarget(nint window, Func<nint, int, bool> ha
     private const string PipeArgument = @"--input-ipc-server=\\.\pipe\";
     private readonly TaskCompletionSource _attached = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _stop = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly object _lifetime = new();
+    private int _launchClaimed;
     internal Task Attached => _attached.Task;
     internal Task StopRequested => _stop.Task;
     internal bool AttachTimedOut { get; private set; }
@@ -43,15 +46,38 @@ internal sealed class HostedPlaybackTarget(nint window, Func<nint, int, bool> ha
         };
     }
 
-    internal void RequestStop() => _stop.TrySetResult();
+    internal bool TryClaimLaunch() => Interlocked.Exchange(ref _launchClaimed, 1) == 0;
+
+    // The final Stop check and synchronous creation of the owned process have
+    // one ordering. Work done to prepare a launch does not reserve its right to start.
+    internal bool TryStartProcess(Func<Process?> start, out Process? process)
+    {
+        lock (_lifetime)
+        {
+            process = null;
+            if (_stop.Task.IsCompleted) return false;
+            process = start();
+            return true;
+        }
+    }
+
+    internal void RequestStop()
+    {
+        lock (_lifetime) _stop.TrySetResult();
+    }
+
     internal Task ReleaseWindowAsync() => releaseWindow();
     internal void NoteTimeout() => AttachTimedOut = true;
 
     internal bool TryAttach(int process)
     {
-        if (!hasChild(window, process)) return false;
-        _attached.TrySetResult();
-        return true;
+        if (_stop.Task.IsCompleted || !hasChild(window, process)) return false;
+        lock (_lifetime)
+        {
+            if (_stop.Task.IsCompleted || AttachTimedOut) return false;
+            _attached.TrySetResult();
+            return true;
+        }
     }
 
     internal bool CanFallback(int exitCode, PlaybackHealthSnapshot? health) =>
