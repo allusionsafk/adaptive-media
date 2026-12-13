@@ -362,7 +362,9 @@ public sealed class PlaybackHealthClassifier
     private (SustainedPlaybackHealth, string) ClassifyEnd(PlaybackEnd end)
     {
         if (!end.ProcessStarted)
-            return (SustainedPlaybackHealth.RuntimeFailure, "The player could not be started.");
+            return end.StopRequested
+                ? (SustainedPlaybackHealth.UserStopped, "Playback was cancelled before the player started.")
+                : (SustainedPlaybackHealth.RuntimeFailure, "The player could not be started.");
         // A recovery stop may end in a forced termination; that exit code says
         // nothing new, and it must never read as the user having stopped.
         if (end.RecoveryStop)

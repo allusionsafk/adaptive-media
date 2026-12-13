@@ -278,6 +278,13 @@ internal static class PlaybackRecoveryTests
                     new SystemSummary { MpvPath = stableExe }, new AppSettings { AutoHdrSwitch = false, NativeDolbyVisionLane = false }, new(384, 216));
                 eligible = WatchLaterResume.ApplyChoice(eligible, new(local, 6, "fixture", DateTime.UtcNow),
                     resume: true, WatchLaterResume.OwnedDirectory(root));
+                string launchesFile = Path.Combine(stableDir, "launches.txt");
+                int LaunchCount() => File.Exists(launchesFile) ? File.ReadAllLines(launchesFile).Length : 0;
+                string bookmark = Path.Combine(WatchLaterResume.OwnedDirectory(root), Convert.ToHexString(
+                    System.Security.Cryptography.MD5.HashData(System.Text.Encoding.UTF8.GetBytes(local))));
+                Directory.CreateDirectory(Path.GetDirectoryName(bookmark)!);
+                File.WriteAllText(bookmark, "start=6\n");
+                byte[] priorBookmark = File.ReadAllBytes(bookmark);
                 check(HostedPlaybackTarget.CanHost(eligible), "HOSTED: compatibility H.264 SDR local media is eligible");
                 await hostedService.LaunchAsync(eligible, 0);
                 check(hostedService.LastReport!.Attempts.Single().Arguments.SequenceEqual(eligible.Arguments),
@@ -318,10 +325,91 @@ internal static class PlaybackRecoveryTests
                 File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), "play");
                 var cancelled = new HostedPlaybackTarget(123, (_, _) => false, () => Task.CompletedTask);
                 cancelled.RequestStop();
-                await hostedService.LaunchHostedAsync(eligible, cancelled, 3);
-                check(hostedService.LastReport!.Attempts.Count <= 1 &&
+                int beforeCancel = LaunchCount();
+                check(await hostedService.LaunchHostedAsync(eligible, cancelled, 3) == 0 && LaunchCount() == beforeCancel &&
                       hostedService.LastPlaybackHealth?.State == SustainedPlaybackHealth.UserStopped,
-                    "HOSTED: close before attachment never reopens a separate player");
+                    "HOSTED: a target already stopped when handed off must start zero players");
+
+                var initializing = new HostedPlaybackTarget(123, (_, _) => false, () => Task.CompletedTask);
+                var initializingService = new PlaybackService
+                {
+                    NativeDolbyVision = null, HealthPolicy = FastHealth,
+                    TransitionObserverFactory = display => { initializing.RequestStop(); return new(display); },
+                };
+                check(await initializingService.LaunchHostedAsync(eligible, initializing, 3) == 0 && LaunchCount() == beforeCancel,
+                    "HOSTED: Stop during initialization still wins at the process creation boundary");
+
+                HostedPlaybackTarget attaching = null!;
+                int attachPid = 0;
+                attaching = new(123, (_, pid) => { attachPid = pid; attaching.RequestStop(); return true; }, () => Task.CompletedTask);
+                check(await hostedService.LaunchHostedAsync(eligible, attaching, 3) == 0 && LaunchCount() == beforeCancel + 1 &&
+                      attachPid != 0 && !attaching.Attached.IsCompleted &&
+                      hostedService.LastPlaybackHealth?.State == SustainedPlaybackHealth.UserStopped,
+                    "HOSTED: Stop during attachment stops the owned peer and discards the late handle result");
+
+                var single = new HostedPlaybackTarget(123, (_, _) => true, () => Task.CompletedTask);
+                var firstLaunch = hostedService.LaunchHostedAsync(eligible, single, 3);
+                try
+                {
+                    await single.Attached.WaitAsync(TimeSpan.FromSeconds(3));
+                    var duplicate = hostedService.LaunchHostedAsync(eligible, single, 3);
+                    single.RequestStop();
+                    await Task.WhenAll(firstLaunch, duplicate);
+                    check(LaunchCount() == beforeCancel + 2 && hostedService.LastReport!.Attempts.Count == 1,
+                        "HOSTED: a duplicate request cannot launch a second peer or replace the active report");
+                }
+                finally { single.RequestStop(); await firstLaunch; }
+
+                File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), "host-fail");
+                int beforeRunningFallback = LaunchCount();
+                var runningFallback = new HostedPlaybackTarget(123, (_, _) => false, () => Task.CompletedTask);
+                var running = hostedService.LaunchHostedAsync(eligible, runningFallback);
+                await using (var fallbackPeer = new MpvIpc(eligible.PipeName))
+                {
+                    using var connect = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    await fallbackPeer.ConnectAsync(connect.Token);
+                    runningFallback.RequestStop();
+                    // A red run must also close its own fake peer before exiting.
+                    bool stopped = await Task.WhenAny(running, Task.Delay(TimeSpan.FromSeconds(4))) == running;
+                    if (!stopped)
+                    {
+                        using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                        await fallbackPeer.CommandAsync(["quit"], cleanup.Token);
+                    }
+                    check(await running.WaitAsync(TimeSpan.FromSeconds(4)) == 0 && stopped &&
+                          LaunchCount() == beforeRunningFallback + 2 &&
+                          hostedService.LastPlaybackHealth?.State == SustainedPlaybackHealth.UserStopped,
+                        "HOSTED: the target's Stop reaps its running separate fallback without a third start");
+                }
+
+                int beforeRelease = LaunchCount();
+                HostedPlaybackTarget releasing = null!;
+                int releases = 0;
+                releasing = new(123, (_, _) => false, async () =>
+                {
+                    releases++;
+                    releasing.RequestStop();
+                    await Task.Yield();
+                });
+                check(await hostedService.LaunchHostedAsync(eligible, releasing, 0) == 1 &&
+                      releases == 1 && LaunchCount() == beforeRelease + 1 &&
+                      hostedService.LastPlaybackHealth?.State == SustainedPlaybackHealth.RuntimeFailure,
+                    "HOSTED: late Stop vetoes fallback without hiding the prior hosted failure");
+
+                var beforeFallback = new HostedPlaybackTarget(123, (_, _) => false, () => Task.CompletedTask);
+                void StopAtFallback(string status)
+                {
+                    if (status.Contains("Opening the same playback plan", StringComparison.Ordinal)) beforeFallback.RequestStop();
+                }
+                hostedService.StatusChanged += StopAtFallback;
+                try
+                {
+                    check(await hostedService.LaunchHostedAsync(eligible, beforeFallback, 0) == 0 && LaunchCount() == beforeRelease + 2,
+                        "HOSTED: Stop after fallback selection still prevents separate process creation");
+                }
+                finally { hostedService.StatusChanged -= StopAtFallback; }
+                check(File.ReadAllBytes(bookmark).SequenceEqual(priorBookmark),
+                    "HOSTED: cancelled initialization, attachment and fallback preserve the owned bookmark");
 
                 var hdr = eligible with { Source = eligible.Source with { Transfer = "pq" } };
                 var playlist = eligible with { Arguments = eligible.Arguments.Add(local) };
