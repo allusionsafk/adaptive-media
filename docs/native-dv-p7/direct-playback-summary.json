@@ -71,11 +71,11 @@
       "PipelineState": {
         "SchemaVersion": 1,
         "Requested": {
-          "SourcePath": "C:\\Users\\jidan\\Downloads\\The.Mandalorian.And.Grogu.2026.2160p.UHD.BluRay.REMUX.DV.P7.HDR.MULTi.H265-BTM\\The.Mandalorian.And.Grogu.2026.2160p.UHD.BluRay.REMUX.DV.P7.HDR.MULTi[Ben The Men].mkv",
+          "SourcePath": "<local source>\\source.mkv",
           "SourceClassification": "FEL",
           "NativeProfile7Playback": true,
           "EnhancementLayer": true,
-          "RuntimeExecutable": "C:\\Users\\jidan\\AppData\\Local\\AdaptiveMediaDev\\native-zero-disk-dv-p7\\.artifacts\\native-dv\\runtime\\b84ab4721365118925c052c87b4e9c940444ef266be3ee7999ddcb847c11a7c5\\extracted\\mpv.com",
+          "RuntimeExecutable": "<repo>\\.artifacts\\native-dv\\runtime\\b84ab4721365118925c052c87b4e9c940444ef266be3ee7999ddcb847c11a7c5\\extracted\\mpv.com",
           "Renderer": "gpu-next",
           "GpuApi": "d3d11",
           "GpuContext": "d3d11",
@@ -126,7 +126,7 @@
         "Reasons": []
       },
       "Capture": {
-        "Path": "C:\\Users\\jidan\\AppData\\Local\\AdaptiveMediaDev\\native-zero-disk-dv-p7\\.artifacts\\native-dv\\runs\\proof2-fel-on-a\\captures\\enhancement-yes.png",
+        "Path": "<repo>\\.artifacts\\native-dv\\runs\\proof2-fel-on-a\\captures\\enhancement-yes.png",
         "Bytes": 3549612,
         "Sha256": "1b0b69d0b72ed5c17fe6e6e2436b93c68b3f4dc05826b3d3891e5af29d581711",
         "RequestedTimestamp": 300.0,
@@ -207,11 +207,11 @@
       "PipelineState": {
         "SchemaVersion": 1,
         "Requested": {
-          "SourcePath": "C:\\Users\\jidan\\Downloads\\The.Mandalorian.And.Grogu.2026.2160p.UHD.BluRay.REMUX.DV.P7.HDR.MULTi.H265-BTM\\The.Mandalorian.And.Grogu.2026.2160p.UHD.BluRay.REMUX.DV.P7.HDR.MULTi[Ben The Men].mkv",
+          "SourcePath": "<local source>\\source.mkv",
           "SourceClassification": "FEL",
           "NativeProfile7Playback": true,
           "EnhancementLayer": true,
-          "RuntimeExecutable": "C:\\Users\\jidan\\AppData\\Local\\AdaptiveMediaDev\\native-zero-disk-dv-p7\\.artifacts\\native-dv\\runtime\\b84ab4721365118925c052c87b4e9c940444ef266be3ee7999ddcb847c11a7c5\\extracted\\mpv.com",
+          "RuntimeExecutable": "<repo>\\.artifacts\\native-dv\\runtime\\b84ab4721365118925c052c87b4e9c940444ef266be3ee7999ddcb847c11a7c5\\extracted\\mpv.com",
           "Renderer": "gpu-next",
           "GpuApi": "d3d11",
           "GpuContext": "d3d11",
@@ -262,7 +262,7 @@
         "Reasons": []
       },
       "Capture": {
-        "Path": "C:\\Users\\jidan\\AppData\\Local\\AdaptiveMediaDev\\native-zero-disk-dv-p7\\.artifacts\\native-dv\\runs\\proof2-fel-on-b\\captures\\enhancement-yes.png",
+        "Path": "<repo>\\.artifacts\\native-dv\\runs\\proof2-fel-on-b\\captures\\enhancement-yes.png",
         "Bytes": 3549612,
         "Sha256": "1b0b69d0b72ed5c17fe6e6e2436b93c68b3f4dc05826b3d3891e5af29d581711",
         "RequestedTimestamp": 300.0,
@@ -343,11 +343,11 @@
       "PipelineState": {
         "SchemaVersion": 1,
         "Requested": {
-          "SourcePath": "C:\\Users\\jidan\\Downloads\\The.Mandalorian.And.Grogu.2026.2160p.UHD.BluRay.REMUX.DV.P7.HDR.MULTi.H265-BTM\\The.Mandalorian.And.Grogu.2026.2160p.UHD.BluRay.REMUX.DV.P7.HDR.MULTi[Ben The Men].mkv",
+          "SourcePath": "<local source>\\source.mkv",
           "SourceClassification": "Unknown",
           "NativeProfile7Playback": true,
           "EnhancementLayer": false,
-          "RuntimeExecutable": "C:\\Users\\jidan\\AppData\\Local\\AdaptiveMediaDev\\native-zero-disk-dv-p7\\.artifacts\\native-dv\\runtime\\b84ab4721365118925c052c87b4e9c940444ef266be3ee7999ddcb847c11a7c5\\extracted\\mpv.com",
+          "RuntimeExecutable": "<repo>\\.artifacts\\native-dv\\runtime\\b84ab4721365118925c052c87b4e9c940444ef266be3ee7999ddcb847c11a7c5\\extracted\\mpv.com",
           "Renderer": "gpu-next",
           "GpuApi": "d3d11",
           "GpuContext": "d3d11",
@@ -398,7 +398,7 @@
         "Reasons": []
       },
       "Capture": {
-        "Path": "C:\\Users\\jidan\\AppData\\Local\\AdaptiveMediaDev\\native-zero-disk-dv-p7\\.artifacts\\native-dv\\runs\\proof2-fel-off\\captures\\enhancement-no.png",
+        "Path": "<repo>\\.artifacts\\native-dv\\runs\\proof2-fel-off\\captures\\enhancement-no.png",
         "Bytes": 3525899,
         "Sha256": "17991e8aff1cbc7422198744bdea495e7a3f1f1eac81414d72d71aaf9bc29128",
         "RequestedTimestamp": 300.0,

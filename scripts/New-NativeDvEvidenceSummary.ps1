@@ -248,6 +248,8 @@ $summary = [ordered]@{
 }
 
 $json = $summary | ConvertTo-Json -Depth 40
+# This file is public: leave out the user's folders and the name of the source file.
+$json = [regex]::Replace($json, '(?i)[a-z]:\\\\Users\\\\[^\\"]+(\\\\Downloads\\\\[^"]*)?', '<local>')
 $full = [IO.Path]::GetFullPath($OutputPath)
 Set-Content -LiteralPath $full -Value $json -Encoding utf8NoBOM
 Write-Host "Native Dolby Vision evidence summary: $gate ($full)"
