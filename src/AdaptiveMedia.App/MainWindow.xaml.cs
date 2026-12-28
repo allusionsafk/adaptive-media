@@ -236,8 +236,6 @@ public partial class MainWindow : Window
     {
         Page.VerticalAlignment = VerticalAlignment.Top;
         DetailsToggle.Visibility = Visibility.Visible;
-        HeroEyebrow.Text = "Ready to play";
-        HeroEyebrow.Visibility = Visibility.Visible;
         HeroTitle.Text = PlaybackPresentation.MediaTitle(_pendingItems);
         HeroTitle.FontSize = 38;
         HeroBody.Text = "Checking this media…";
@@ -364,10 +362,8 @@ public partial class MainWindow : Window
         if (RememberCheck.IsChecked == true) SavePlaybackDefaults();
         try
         {
-            // The picture is in the player window; a disabled Play here would only be noise.
-            PlayButton.Visibility = Visibility.Collapsed;
-            StatusText.Margin = new Thickness(0);
-            HeroEyebrow.Text = "Now playing";
+            // The player owns the picture. Keep only its current status here.
+            PlaybackActions.Visibility = Visibility.Collapsed;
             StatusText.Text = "Playing — close the player to return";
             RuntimeText.Text = "Starting the reviewed playback plan…";
             AttentionCard.Visibility = Visibility.Collapsed;
@@ -391,9 +387,7 @@ public partial class MainWindow : Window
             if (_closeAfterPlayback) Close();
             if (!_closed)
             {
-                HeroEyebrow.Text = "Ready to play";
-                PlayButton.Visibility = Visibility.Visible;
-                StatusText.Margin = new Thickness(18, 0, 0, 0);
+                PlaybackActions.Visibility = Visibility.Visible;
                 RefreshPlaybackState();
                 if (_preparedPlan is { } prepared)
                 {
@@ -652,7 +646,7 @@ public partial class MainWindow : Window
     {
         DropSurface.Background = Res(active ? "Dm.SurfaceDropActive" : "Dm.SurfaceDrop");
         DropOutline.Stroke = active ? Res("Dm.BorderSelected") : Brushes.Transparent;
-        DropTitle.Text = active ? "Release to open" : "Drop a video here";
+        DropTitle.Text = active ? "Release to open" : "Drop files or folders here";
     }
 
     private void Window_DragOver(object sender, DragEventArgs e)
