@@ -301,8 +301,19 @@ public sealed class PlaybackService
         return plan;
     }
 
-    public async Task<int> LaunchAsync(PlaybackPlan plan, double? stopAfterSeconds = null)
+    public Task<int> LaunchAsync(PlaybackPlan plan, double? stopAfterSeconds = null) =>
+        LaunchCoreAsync(plan, null, stopAfterSeconds);
+
+    internal Task<int> LaunchHostedAsync(PlaybackPlan plan, HostedPlaybackTarget hosted, double? stopAfterSeconds = null) =>
+        LaunchCoreAsync(plan, hosted, stopAfterSeconds);
+
+    private async Task<int> LaunchCoreAsync(PlaybackPlan plan, HostedPlaybackTarget? hosted, double? stopAfterSeconds)
     {
+        if (hosted is not null && !HostedPlaybackTarget.CanHost(plan))
+        {
+            await hosted.ReleaseWindowAsync();
+            hosted = null;
+        }
         if (plan.Renderer.StartsWith("Native Dolby Vision", StringComparison.Ordinal) &&
             !_nativeSelections.ContainsKey(plan.PipeName))
             throw new InvalidOperationException("This native playback plan has expired. Prepare playback again.");
@@ -351,7 +362,19 @@ public sealed class PlaybackService
             StatusChanged?.Invoke(plan.Summary);
         }
 
-        var stableRun = await RunOnceAsync(plan, stopAfterSeconds, gate, PlaybackAttemptKind.Stable);
+        var first = hosted is null ? plan : hosted.CreatePlan(plan);
+        LastReport.Plan = first;
+        var stableRun = await RunOnceAsync(first, stopAfterSeconds, gate, PlaybackAttemptKind.Stable, hosted);
+        if (hosted is not null && hosted.CanFallback(stableRun.ExitCode, stableRun.Health))
+        {
+            await hosted.ReleaseWindowAsync();
+            if (!hosted.StopRequested.IsCompleted)
+            {
+                Announce("Hosted video could not start. Opening the same playback plan in the separate player.");
+                LastReport.Plan = plan;
+                stableRun = await RunOnceAsync(plan, stopAfterSeconds, gate, PlaybackAttemptKind.Stable);
+            }
+        }
         int code = stableRun.ExitCode;
         if (plan.Renderer != "Compatibility D3D11" && ShouldRecoverTransition(stableRun))
         {
@@ -846,10 +869,10 @@ public sealed class PlaybackService
         catch (System.ComponentModel.Win32Exception) { /* Exiting; nothing more to do. */ }
     }
 
-    /// <summary>Stop an owned player for recovery: a graceful quit when the player
+    /// <summary>Stop an owned player: a graceful quit when the player
     /// still answers, a bounded wait, then termination of exactly this process —
     /// never any other player, whatever its name.</summary>
-    private async Task StopForRecoveryAsync(Process process, string pipeName, bool graceful)
+    private async Task StopOwnedPlayerAsync(Process process, string pipeName, bool graceful, bool userStop = false)
     {
         if (graceful)
         {
@@ -873,7 +896,9 @@ public sealed class PlaybackService
         try
         {
             process.Kill(entireProcessTree: false);
-            DiagnosticsStore.Event("warning", "playback-recovery", "The unresponsive player was terminated for recovery.");
+            DiagnosticsStore.Event("warning", userStop ? "player-stop" : "playback-recovery",
+                userStop ? "The unresponsive hosted player was terminated after the window was closed."
+                    : "The unresponsive player was terminated for recovery.");
         }
         catch (InvalidOperationException) { /* Already exited. */ }
         catch (System.ComponentModel.Win32Exception) { /* Exiting; nothing more to do. */ }
@@ -923,7 +948,7 @@ public sealed class PlaybackService
     }
 
     private async Task<AttemptRun> RunOnceAsync(PlaybackPlan plan, double? stopAfterSeconds,
-        PlaybackRecoveryGate gate, PlaybackAttemptKind kind)
+        PlaybackRecoveryGate gate, PlaybackAttemptKind kind, HostedPlaybackTarget? hosted = null)
     {
         LastReport!.Attempts.Add(plan);
         LastReport.Observed.Clear();
@@ -971,11 +996,12 @@ public sealed class PlaybackService
         {
             started = Process.Start(NativeProcess.StartInfo(plan.Executable, plan.Arguments));
         }
-        catch (Exception ex) when (isNative && ex is System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException)
+        catch (Exception ex) when ((isNative || hosted is not null) &&
+            ex is System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException)
         {
             // A native runtime that cannot be started is a health signal, not an
             // error for the user: the lane still has a fallback to try.
-            DiagnosticsStore.Event("warning", "native-dv-launch", "The native runtime could not be started: " + ex.Message);
+            DiagnosticsStore.Event("warning", isNative ? "native-dv-launch" : "hosted-launch", "The player could not be started: " + ex.Message);
             EndHealth(health, clock, false, -1);
             evidence.Finish(health.Snapshot());
             gate.Retire(health.AttemptId);
@@ -993,7 +1019,7 @@ public sealed class PlaybackService
             EndHealth(health, clock, false, -1);
             evidence.Finish(health.Snapshot());
             gate.Retire(health.AttemptId);
-            if (isNative) return new(-1, false, clock.Elapsed, null, health.Snapshot());
+            if (isNative || hosted is not null) return new(-1, false, clock.Elapsed, null, health.Snapshot());
             throw new IOException("Could not start the player.");
         }
         using var process = started;
@@ -1019,7 +1045,7 @@ public sealed class PlaybackService
                 DiagnosticsStore.Event("warning", "playback-recovery",
                     $"Stopping attempt {health.AttemptId} ({health.Runtime}) to recover from {transition.To}.");
                 StatusChanged?.Invoke(plan.Summary + "\n" + PlaybackHealthText.Describe(transition.To) + "\nRecovering playback…");
-                recoveryStop = StopForRecoveryAsync(process, plan.PipeName, graceful: transition.To == SustainedPlaybackHealth.Stalled);
+                recoveryStop = StopOwnedPlayerAsync(process, plan.PipeName, graceful: transition.To == SustainedPlaybackHealth.Stalled);
             };
         var stdout = process.StandardOutput.ReadToEndAsync(); var stderr = process.StandardError.ReadToEndAsync();
         using var cancellation = new CancellationTokenSource();
@@ -1029,6 +1055,8 @@ public sealed class PlaybackService
         using var listenerStop = new CancellationTokenSource();
         Task endListener = health.ListenForFileEventsAsync(listenerStop.Token);
         Task sampling = health.RunAsync(connected.Task, clock, cancellation.Token);
+        Task hostedWindow = hosted is null ? Task.CompletedTask :
+            WatchHostedWindowAsync(hosted, process, plan.PipeName, health, cancellation.Token);
         await process.WaitForExitAsync();
         DiagnosticsStore.Event("info", "player-exited", "Player process exited.");
         cancellation.Cancel();
@@ -1039,7 +1067,9 @@ public sealed class PlaybackService
         else listenerStop.Cancel();
         await endListener;
         await recoveryStop;
+        await hostedWindow;
         int exitCode = process.ExitCode;
+        if (hosted?.AttachTimedOut == true && !hosted.StopRequested.IsCompleted && exitCode == 0) exitCode = -1;
         // The experimental runtime may fault inside vendor teardown after the film has
         // ended or after DemiMedia asked it to stop. That is a completed stop, not a
         // failed playback; a fault while it is still playing is never contained.
@@ -1068,6 +1098,31 @@ public sealed class PlaybackService
         return new(exitCode, true, clock.Elapsed, claimed, final,
             exitCode != 0 || claimed is not null ? transitionObserver.ClassifyFailure(error)
                 : PlaybackTransitionFailure.None);
+    }
+
+    private async Task WatchHostedWindowAsync(HostedPlaybackTarget hosted, Process process, string pipe,
+        PlaybackHealthMonitor health, CancellationToken cancellation)
+    {
+        try
+        {
+            var clock = Stopwatch.StartNew();
+            while (!hosted.StopRequested.IsCompleted && !hosted.TryAttach(process.Id))
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (clock.Elapsed >= TimeSpan.FromSeconds(5))
+                {
+                    hosted.NoteTimeout();
+                    health.MarkRecoveryStop();
+                    await StopOwnedPlayerAsync(process, pipe, graceful: true);
+                    return;
+                }
+                await Task.WhenAny(hosted.StopRequested, Task.Delay(75, cancellation));
+            }
+            await hosted.StopRequested.WaitAsync(cancellation);
+            health.MarkStopRequested();
+            await StopOwnedPlayerAsync(process, pipe, graceful: true, userStop: true);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
     }
 
     /// <summary>Close an attempt's health with how its process ended, and keep the

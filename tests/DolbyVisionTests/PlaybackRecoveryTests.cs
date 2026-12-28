@@ -41,6 +41,7 @@ internal static class PlaybackRecoveryTests
         string? startArgument = args.FirstOrDefault(x => x.StartsWith("--start="))?[8..];
         File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "launches.txt"), mode + (startArgument is null ? "" : "|start=" + startArgument) + "\n");
         if (mode == "fail") return 1;
+        if (mode == "host-fail" && args.TakeWhile(x => x != "--").Any(x => x.StartsWith("--wid=", StringComparison.Ordinal))) return 1;
         if (mode == "media") return 2;
         if (mode == "clean") return 0;
         string pipeName = args.Single(x => x.StartsWith("--input-ipc-server="))[19..];
@@ -266,6 +267,71 @@ internal static class PlaybackRecoveryTests
                   nativeAudio.Reasons.Any(x => x.Contains("passthrough is unavailable")),
                 "RECOVERY: native DV keeps the audio request visible but does not pretend to plan unqualified passthrough");
             if (only == "probe") return;
+            if (only is null or "hosted")
+            {
+                string local = Path.Combine(root, "hosted fixture.mp4");
+                File.WriteAllText(local, "hosted protocol fixture");
+                File.WriteAllText(Path.Combine(stableDir, "probe.txt"), "AMPROBE|384|216|24|h264|bt.1886|bt.709|aac|yuv420p|1.777777|12\n");
+                File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), "play");
+                var hostedService = new PlaybackService { NativeDolbyVision = null, HealthPolicy = FastHealth };
+                var eligible = await hostedService.PrepareAsync([local], new("Compatibility", "Off", "Off", false, false),
+                    new SystemSummary { MpvPath = stableExe }, new AppSettings { AutoHdrSwitch = false, NativeDolbyVisionLane = false }, new(384, 216));
+                eligible = WatchLaterResume.ApplyChoice(eligible, new(local, 6, "fixture", DateTime.UtcNow),
+                    resume: true, WatchLaterResume.OwnedDirectory(root));
+                check(HostedPlaybackTarget.CanHost(eligible), "HOSTED: compatibility H.264 SDR local media is eligible");
+                await hostedService.LaunchAsync(eligible, 0);
+                check(hostedService.LastReport!.Attempts.Single().Arguments.SequenceEqual(eligible.Arguments),
+                    "HOSTED: the ordinary playback path still launches the exact original argument vector");
+
+                var target = new HostedPlaybackTarget(123, (_, _) => true, () => Task.CompletedTask);
+                var launched = hostedService.LaunchHostedAsync(eligible, target, 3);
+                await target.Attached.WaitAsync(TimeSpan.FromSeconds(3));
+                target.RequestStop();
+                check(await launched == 0 && hostedService.LastPlaybackHealth?.State == SustainedPlaybackHealth.UserStopped &&
+                      hostedService.LastReport!.Attempts.Count == 1,
+                    "HOSTED: closing a confirmed child stops the owned attempt without a fallback");
+                var hostPlan = hostedService.LastReport!.Attempts.Single();
+                string[] hostOptions = hostPlan.Arguments.TakeWhile(x => x != "--").ToArray();
+                check(hostOptions.Contains("--wid=123") && hostOptions.Contains("--start=6") &&
+                      hostOptions.Contains("--resume-playback=no") &&
+                      hostPlan.PipeName != eligible.PipeName && hostPlan.Arguments.SkipWhile(x => x != "--").SequenceEqual(
+                          eligible.Arguments.SkipWhile(x => x != "--")),
+                    "HOSTED: verified window, fresh IPC, bookmark choice, and media boundary coexist");
+
+                File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), "host-fail");
+                bool detached = false;
+                var failed = new HostedPlaybackTarget(123, (_, _) => false, () => { detached = true; return Task.CompletedTask; });
+                int code = await hostedService.LaunchHostedAsync(eligible, failed, 0);
+                check(code == 0 && detached && hostedService.LastReport!.Attempts.Count == 2 &&
+                      hostedService.LastReport.Attempts[1].Arguments.SequenceEqual(eligible.Arguments) &&
+                      hostedService.LastReport.FallbackHistory.Any(line => line.Contains("separate player")),
+                    "HOSTED: an unattached failed attempt retries once with the unchanged separate plan");
+                File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), "media");
+                var sourceFailure = new HostedPlaybackTarget(123, (_, _) => false, () => Task.CompletedTask);
+                check(await hostedService.LaunchHostedAsync(eligible, sourceFailure, 0) == 2 &&
+                      hostedService.LastReport!.Attempts.Count == 1,
+                    "HOSTED: a known media failure is not replayed in a different window");
+                sourceFailure.NoteTimeout();
+                foreach (var terminal in new[] { SustainedPlaybackHealth.SourceFailure, SustainedPlaybackHealth.UserStopped, SustainedPlaybackHealth.EndedNormally })
+                    check(!sourceFailure.CanFallback(-1, new() { AttemptId = 1, State = terminal }),
+                        $"HOSTED: an attachment timeout does not override {terminal}");
+                File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), "play");
+                var cancelled = new HostedPlaybackTarget(123, (_, _) => false, () => Task.CompletedTask);
+                cancelled.RequestStop();
+                await hostedService.LaunchHostedAsync(eligible, cancelled, 3);
+                check(hostedService.LastReport!.Attempts.Count <= 1 &&
+                      hostedService.LastPlaybackHealth?.State == SustainedPlaybackHealth.UserStopped,
+                    "HOSTED: close before attachment never reopens a separate player");
+
+                var hdr = eligible with { Source = eligible.Source with { Transfer = "pq" } };
+                var playlist = eligible with { Arguments = eligible.Arguments.Add(local) };
+                check(!HostedPlaybackTarget.CanHost(hdr) && !HostedPlaybackTarget.CanHost(playlist) &&
+                      !HostedPlaybackTarget.CanHost(eligible with { Target = eligible.Target with { Fullscreen = true } }),
+                    "HOSTED: HDR, playlists, and planned mpv fullscreen stay with the separate player");
+                File.Delete(Path.Combine(stableDir, "probe.txt"));
+                File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), "base");
+                if (only == "hosted") return;
+            }
             if (only is null or "stable-end")
             {
                 var stableService = new PlaybackService { NativeDolbyVision = null };
