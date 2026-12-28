@@ -143,7 +143,10 @@ public sealed class PlaybackRecoveryGate
 public sealed record PlaybackRecoveryRecord(long FailedAttempt, string FailedRuntime, string Trigger, string Step,
     double? ResumeAt, string Target, string Explanation, PlaybackAttemptKind FailedKind = PlaybackAttemptKind.Stable,
     long? LaunchedAttempt = null, PlaybackAttemptKind? LaunchedKind = null, string? LaunchedRuntime = null,
-    double? LaunchedResumeAt = null);
+    double? LaunchedResumeAt = null)
+{
+    public int? LaunchedPlaylistIndex { get; init; }
+}
 
 public static class PlaybackRecoveryText
 {
@@ -169,5 +172,7 @@ public static class PlaybackRecoveryText
 
     /// <summary>The mpv argument that starts a fresh launch at a resume point.</summary>
     public static string StartArgument(double seconds) =>
-        "--start=" + Math.Max(0, seconds).ToString("0.###", CultureInfo.InvariantCulture);
+        "--start=" + StartValue(seconds);
+
+    internal static string StartValue(double seconds) => Math.Max(0, seconds).ToString("0.###", CultureInfo.InvariantCulture);
 }

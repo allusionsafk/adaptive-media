@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Text;
 using System.Text.Json;
 
 namespace AdaptiveMedia;
@@ -37,6 +38,9 @@ public sealed class PlaybackHealthMonitor
     private long? _currentPlaylistEntry;
     private long _fileEpoch;
     private long _lastAnsweredEpoch;
+    private bool _playlistPositionVerified;
+    private (int Index, long EntryId)? _playlistItem;
+    internal IReadOnlyList<string>? ExpectedPlaylist { get; init; }
 
     public PlaybackHealthMonitor(long attemptId, string pipeName, string runtime, PlaybackHealthPolicy? policy = null)
     {
@@ -61,7 +65,18 @@ public sealed class PlaybackHealthMonitor
     /// stop is attempted, so the exit it causes can never be read as a user stop.</summary>
     public void MarkRecoveryStop() => RecoveryStop = true;
 
-    public PlaybackHealthSnapshot Snapshot() { lock (_gate) return _classifier.Snapshot(); }
+    public PlaybackHealthSnapshot Snapshot()
+    {
+        lock (_gate)
+        {
+            var snapshot = _classifier.Snapshot();
+            if (ExpectedPlaylist is null) return snapshot;
+            if (_playlistPositionVerified && _lastAnsweredEpoch == _fileEpoch && _playlistItem is { } item &&
+                snapshot.ResumePosition is not null)
+                return snapshot with { ResumePlaylistIndex = item.Index };
+            return snapshot with { ResumePosition = null };
+        }
+    }
 
     public void Finish(TimeSpan at, bool processStarted, int exitCode)
     {
@@ -88,6 +103,11 @@ public sealed class PlaybackHealthMonitor
                 catch (IOException) { await Task.Delay(100, connectTimeout.Token); }
             }
             _fileEventsConnected = true;
+            if (ExpectedPlaylist is not null)
+            {
+                await using var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+                await writer.WriteLineAsync("""{"command":["observe_property",1,"playlist"]}""".AsMemory(), connectTimeout.Token);
+            }
             using var reader = new StreamReader(pipe);
             while (await reader.ReadLineAsync(token) is { } line)
             {
@@ -122,7 +142,34 @@ public sealed class PlaybackHealthMonitor
                 if (message.TryGetProperty("reason", out var reason) && reason.ValueKind == JsonValueKind.String)
                     _endFileReason = reason.GetString();
                 break;
+            case "property-change" when ExpectedPlaylist is { } expected && message.TryGetProperty("name", out var property) &&
+                property.ValueKind == JsonValueKind.String && property.GetString() == "playlist":
+                var item = message.TryGetProperty("data", out var data) ? MatchPlaylist(data, expected) : null;
+                lock (_gate)
+                {
+                    if (_playlistItem == item) break;
+                    _playlistItem = item;
+                    _fileEpoch++;
+                }
+                break;
         }
+    }
+
+    private static (int Index, long EntryId)? MatchPlaylist(JsonElement value, IReadOnlyList<string> expected)
+    {
+        if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() != expected.Count) return null;
+        (int, long)? playing = null;
+        for (int i = 0; i < expected.Count; i++)
+        {
+            var item = value[i];
+            if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("filename", out var file) ||
+                file.ValueKind != JsonValueKind.String || file.GetString() != expected[i]) return null;
+            if (!item.TryGetProperty("playing", out var active) || active.ValueKind != JsonValueKind.True) continue;
+            if (playing is not null || !item.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.Number ||
+                !id.TryGetInt64(out long entry) || entry < 0) return null;
+            playing = (i, entry);
+        }
+        return playing;
     }
 
     public async Task RunAsync(Task startupMonitorConnected, Stopwatch clock, CancellationToken token)
@@ -134,8 +181,14 @@ public sealed class PlaybackHealthMonitor
             while (!token.IsCancellationRequested)
             {
                 long fileEpoch;
-                lock (_gate) fileEpoch = _fileEpoch;
-                (var sample, ipc) = await ReadAsync(ipc, clock, token);
+                (int Index, long EntryId)? item;
+                lock (_gate)
+                {
+                    fileEpoch = _fileEpoch;
+                    item = _playlistItem is { } active && (_currentPlaylistEntry is null || active.EntryId == _currentPlaylistEntry)
+                        ? active : null;
+                }
+                (var sample, var verified, ipc) = await ReadAsync(ipc, clock, item, token);
                 if (token.IsCancellationRequested) return;
                 PlaybackHealthTransition? transition = null;
                 lock (_gate)
@@ -143,8 +196,15 @@ public sealed class PlaybackHealthMonitor
                     // A poll straddling a playlist transition cannot describe either file reliably.
                     if (fileEpoch == _fileEpoch)
                     {
-                        if (sample.Responsive) _lastAnsweredEpoch = fileEpoch;
-                        transition = _classifier.Observe(sample);
+                        if (sample.Responsive)
+                        {
+                            _lastAnsweredEpoch = fileEpoch;
+                            _playlistPositionVerified = verified;
+                        }
+                        // Discard the old recovery anchor when item proof is lost,
+                        // even if normal health telemetry still answers.
+                        long sourceEpoch = fileEpoch * 2 + (_playlistPositionVerified && _lastAnsweredEpoch == fileEpoch ? 1 : 0);
+                        transition = _classifier.Observe(ExpectedPlaylist is null ? sample : sample with { SourceEpoch = sourceEpoch });
                     }
                 }
                 if (transition is not null) Transitioned?.Invoke(transition);
@@ -155,7 +215,17 @@ public sealed class PlaybackHealthMonitor
         finally { if (ipc is not null) await ipc.DisposeAsync(); }
     }
 
-    private async Task<(PlaybackHealthSample Sample, MpvIpc? Ipc)> ReadAsync(MpvIpc? ipc, Stopwatch clock, CancellationToken token)
+    private static async Task<bool> IsPlayingAsync(MpvIpc ipc, (int Index, long EntryId) item, CancellationToken token)
+    {
+        if (await ipc.CommandAsync(["get_property", "playlist-playing-pos"], token) is not { ValueKind: JsonValueKind.Number } position ||
+            !position.TryGetInt32(out int index) || index != item.Index) return false;
+        string property = FormattableString.Invariant($"playlist/{item.Index}/id");
+        return await ipc.CommandAsync(["get_property", property], token) is { ValueKind: JsonValueKind.Number } id &&
+            id.TryGetInt64(out long entry) && entry == item.EntryId;
+    }
+
+    private async Task<(PlaybackHealthSample Sample, bool Verified, MpvIpc? Ipc)> ReadAsync(MpvIpc? ipc, Stopwatch clock,
+        (int Index, long EntryId)? item, CancellationToken token)
     {
         var values = new Dictionary<string, JsonElement>(Properties.Length);
         // An unanswered poll has been unanswered since it was sent, not since its
@@ -163,6 +233,7 @@ public sealed class PlaybackHealthMonitor
         TimeSpan sent = clock.Elapsed;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(_policy.SampleInterval * 3);
+        bool verified = false;
         try
         {
             if (ipc is null)
@@ -170,8 +241,12 @@ public sealed class PlaybackHealthMonitor
                 ipc = new MpvIpc(_pipeName);
                 await ipc.ConnectAsync(timeout.Token);
             }
+            // Bracket the time and duration reads on the same connection, so
+            // delayed file events cannot pair one item's time with another.
+            bool matchedBefore = item is { } before && await IsPlayingAsync(ipc, before, timeout.Token);
             foreach (string name in Properties)
                 if (await ipc.CommandAsync(["get_property", name], timeout.Token) is { } value) values[name] = value;
+            verified = matchedBefore && item is { } after && await IsPlayingAsync(ipc, after, timeout.Token);
         }
         // Including while the attempt is being cancelled: a player closing breaks
         // this connection as a matter of course, and observing health must never
@@ -182,9 +257,9 @@ public sealed class PlaybackHealthMonitor
             // No answer inside the budget. The connection is discarded, never
             // reused mid-reply, and this poll is recorded as unanswered.
             if (ipc is not null) await ipc.DisposeAsync();
-            return (new PlaybackHealthSample { AttemptId = AttemptId, At = sent, Responsive = false }, null);
+            return (new PlaybackHealthSample { AttemptId = AttemptId, At = sent, Responsive = false }, false, null);
         }
-        return (Normalize(AttemptId, clock.Elapsed, values), ipc);
+        return (Normalize(AttemptId, clock.Elapsed, values), verified, ipc);
     }
 
     /// <summary>Turn raw property replies into a sample. Only values of the

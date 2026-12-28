@@ -355,13 +355,21 @@ public sealed class PlaybackService
         int code = stableRun.ExitCode;
         if (plan.Renderer != "Compatibility D3D11" && ShouldRecoverTransition(stableRun))
         {
-            var fallback = TransitionFallbackPlan(plan, plan.Executable, stableRun.TransitionFailure,
-                stableRun.Health?.ResumePosition);
-            RecordTransitionRecovery(stableRun);
-            LastReport.Plan = fallback;
-            var compatibleRun = await RunOnceAsync(fallback, stopAfterSeconds, gate, PlaybackAttemptKind.Stable);
-            code = compatibleRun.ExitCode;
-            ReportStableHardFailure(compatibleRun);
+            if (IsPlaylist(plan) && stableRun.Health?.ResumePlaylistIndex is null)
+            {
+                ReportStableHardFailure(stableRun);
+                Announce("Automatic recovery was skipped because the active playlist item or its resume position could not be verified.");
+            }
+            else
+            {
+                var fallback = TransitionFallbackPlan(plan, plan.Executable, stableRun.TransitionFailure,
+                    stableRun.Health?.ResumePosition, stableRun.Health?.ResumePlaylistIndex);
+                RecordTransitionRecovery(stableRun);
+                LastReport.Plan = fallback;
+                var compatibleRun = await RunOnceAsync(fallback, stopAfterSeconds, gate, PlaybackAttemptKind.Stable);
+                code = compatibleRun.ExitCode;
+                ReportStableHardFailure(compatibleRun);
+            }
         }
         else if (plan.Renderer == GeneratedMotionPolicy.Renderer && ShouldRecoverGeneratedMotion(stableRun) &&
                  _generatedMotionStock.TryGetValue(plan.PipeName, out var stock))
@@ -667,6 +675,9 @@ public sealed class PlaybackService
         (run.ExitCode != 0 || run.RecoveryTrigger is not null) &&
         run.Health?.State is not (SustainedPlaybackHealth.UserStopped or SustainedPlaybackHealth.EndedNormally);
 
+    private static bool IsPlaylist(PlaybackPlan plan) =>
+        plan.Arguments.SkipWhile(x => x != "--").Skip(1).Skip(1).Any();
+
     private void RecordTransitionRecovery(AttemptRun run,
         PlaybackAttemptKind failedKind = PlaybackAttemptKind.Stable, string failedRuntime = "stable player")
     {
@@ -685,7 +696,7 @@ public sealed class PlaybackService
     /// build one conservative path without NVIDIA processing or a pinned adapter.
     /// This is a downgrade for the rest of the film; it is never upgraded mid-run.</summary>
     private static PlaybackPlan TransitionFallbackPlan(PlaybackPlan failed, string executable,
-        PlaybackTransitionFailure failure, double? resumeAt)
+        PlaybackTransitionFailure failure, double? resumeAt, int? playlistIndex = null)
     {
         var screens = MonitorInventory.GetScreens();
         var displays = DisplayCapabilityProbe.Read();
@@ -705,7 +716,7 @@ public sealed class PlaybackService
             Reasons = plan.Reasons.Insert(0, failure == PlaybackTransitionFailure.PowerTransition
                 ? "The player failed across a power transition; display capability was rechecked before a single compatibility resume."
                 : "The graphics device was lost; display capability was rechecked before a single compatibility resume.")
-        }, resumeAt);
+        }, resumeAt, playlistIndex);
     }
 
     /// <summary>The final health of the attempt that ran last, plus the worst
@@ -722,15 +733,29 @@ public sealed class PlaybackService
 
     /// <summary>A fresh plan that starts at the resume point. Only ever applied to a
     /// plan that was just built for the replacement attempt.</summary>
-    private static PlaybackPlan WithResume(PlaybackPlan plan, double? resumeAt)
+    private static PlaybackPlan WithResume(PlaybackPlan plan, double? resumeAt, int? playlistIndex = null)
     {
         if (resumeAt is not double at) return plan;
-        var arguments = plan.Arguments.Where(x => !x.StartsWith("--start=", StringComparison.Ordinal)).ToList();
-        int split = arguments.IndexOf("--");
-        arguments.Insert(split < 0 ? arguments.Count : split, PlaybackRecoveryText.StartArgument(at));
-        return plan with { Arguments = [.. arguments], UserResumeAt = null, RecoveryResumeAt = at,
+        var arguments = plan.Arguments.TakeWhile(x => x != "--")
+            .Where(x => !x.StartsWith("--start=", StringComparison.Ordinal) && !x.StartsWith("--playlist-start=", StringComparison.Ordinal)).ToList();
+        string reason;
+        if (playlistIndex is int index)
+        {
+            string selected = index.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            arguments.Add("--playlist-start=" + selected);
+            arguments.Add("--script-opts-append=adaptive-playback-resume_index=" + selected);
+            arguments.Add("--script-opts-append=adaptive-playback-resume_start=" + PlaybackRecoveryText.StartValue(at));
+            reason = $"Requested a recovery seek near {PlaybackRecoveryText.Position(at)} in playlist item {index + 1}.";
+        }
+        else
+        {
+            arguments.Add(PlaybackRecoveryText.StartArgument(at));
+            reason = "Resumed near " + PlaybackRecoveryText.Position(at) + " after automatic recovery.";
+        }
+        arguments.AddRange(plan.Arguments.SkipWhile(x => x != "--"));
+        return plan with { Arguments = [.. arguments], UserResumeAt = null, RecoveryResumeAt = at, RecoveryPlaylistIndex = playlistIndex,
             Reasons = plan.Reasons.Where(x => !x.StartsWith("User chose Resume", StringComparison.Ordinal)).ToImmutableArray()
-                .Add("Resumed near " + PlaybackRecoveryText.Position(at) + " after automatic recovery.") };
+                .Add(reason) };
     }
 
     /// <summary>A startup fallback keeps the user's selected starting point. Once
@@ -799,12 +824,14 @@ public sealed class PlaybackService
             if (index < 0) return;
             double? resume = started.Plan.Arguments.TakeWhile(x => x != "--").LastOrDefault(x => x.StartsWith("--start=", StringComparison.Ordinal)) is { } start &&
                 double.TryParse(start[8..], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double at) ? at : null;
+            int? playlistIndex = started.Plan.RecoveryPlaylistIndex;
             var record = LastReport.Recovery[index];
             bound = record with
             {
                 // The step follows what launched, whatever was selected.
                 Step = started.Kind == PlaybackAttemptKind.NativePrevious ? nameof(PlaybackRecoveryStep.RetryOnPreviousNative) : nameof(PlaybackRecoveryStep.UseStablePlayback),
                 LaunchedAttempt = started.AttemptId, LaunchedKind = started.Kind, LaunchedRuntime = started.Runtime, LaunchedResumeAt = resume,
+                LaunchedPlaylistIndex = playlistIndex,
             };
             LastRecovery = LastReport.Recovery[index] = bound;
         }
@@ -936,7 +963,10 @@ public sealed class PlaybackService
         // earlier attempt's samples or verdict can reach this one.
         string runtime = isNative && _nativeAttempts.TryGetValue(plan.PipeName, out var owner)
             ? "native generation " + (owner.GenerationId ?? "unknown") : "stable player";
-        var health = new PlaybackHealthMonitor(Interlocked.Increment(ref _healthAttempts), plan.PipeName, runtime, HealthPolicy);
+        var health = new PlaybackHealthMonitor(Interlocked.Increment(ref _healthAttempts), plan.PipeName, runtime, HealthPolicy)
+        {
+            ExpectedPlaylist = IsPlaylist(plan) ? plan.Arguments.SkipWhile(x => x != "--").Skip(1).ToArray() : null,
+        };
         gate.Activate(health.AttemptId);
         health.Transitioned += transition => ReportHealth(plan, health, transition);
         _health = health;
@@ -1002,10 +1032,12 @@ public sealed class PlaybackService
         BindPendingRecovery(evidence);
         // A stall or freeze of playback that had started claims this playback's
         // recovery for this attempt, once, and stops exactly this process. Stable
-        // playback has nowhere to go in V1, so it is only reported.
+        // playback has nowhere to go in V1, so it is only reported. A live
+        // playlist can change items while stopping. Its recovery is evaluated
+        // only after the player exits, with evidence from the final item.
         SustainedPlaybackHealth? claimed = null;
         Task recoveryStop = Task.CompletedTask;
-        if (kind != PlaybackAttemptKind.Stable || plan.Renderer != "Compatibility D3D11")
+        if (health.ExpectedPlaylist is null && (kind != PlaybackAttemptKind.Stable || plan.Renderer != "Compatibility D3D11"))
             health.Transitioned += transition =>
             {
                 if (transition.To is not (SustainedPlaybackHealth.Stalled or SustainedPlaybackHealth.Frozen) ||

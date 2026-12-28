@@ -22,6 +22,7 @@ public sealed record PlaybackPlan(string Executable, ImmutableArray<string> Argu
     double? UserResumeAt = null, double? RecoveryResumeAt = null, DisplayColorPlan? Color = null,
     bool FitPlanned = false)
 {
+    public int? RecoveryPlaylistIndex { get; init; }
     public string ArgumentVectorSha256 => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
         System.Text.Encoding.UTF8.GetBytes(string.Join('\0', Arguments))));
     public string Summary => $"{(Source.Known ? $"{Source.Width} × {Source.Height}" : "Source dimensions unknown")} · {(Source.IsHdr ? "HDR" : "SDR / unspecified")}\n" +

@@ -38,7 +38,9 @@ internal static class PlaybackRecoveryTests
         }
         string mode = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "behavior.txt"));
         bool shortSession = mode is "short-eof" or "short-quit" or "playlist-transition";
-        string? startArgument = args.FirstOrDefault(x => x.StartsWith("--start="))?[8..];
+        bool playlistStall = mode == "playlist-stall";
+        bool playlistFailure = mode is "playlist-known" or "playlist-unknown" or "playlist-changed" or "playlist-straddled";
+        string? startArgument = args.TakeWhile(x => x != "--").FirstOrDefault(x => x.StartsWith("--start="))?[8..];
         File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "launches.txt"), mode + (startArgument is null ? "" : "|start=" + startArgument) + "\n");
         if (mode == "fail") return 1;
         if (mode == "media") return 2;
@@ -62,12 +64,12 @@ internal static class PlaybackRecoveryTests
                 await Task.Delay(1500);
                 File.AppendAllText(log, "Dolby Vision Profile 7 splitter: BL stream 0, virtual EL stream 1 (dependent_track)\n[vd] Opening decoder hevc\n[vd] Opening decoder hevc\n[vd] Selected decoder: hevc\n[vf] [el_pair]\nsh_dovi_compose_nlq\n[vd] Using hardware decoding (d3d11va).\n");
             });
-        bool progresses = mode is "play" or "late-compose" or "pause" or "freeze" or "stall" or "crash-late" or "freeze-crash" or "gpu-lost-late" or "power-fail-late" or "stop-fault" or "eof-fault";
+        bool progresses = playlistFailure || playlistStall || mode is "play" or "late-compose" or "pause" or "freeze" or "stall" or "crash-late" or "freeze-crash" or "gpu-lost-late" or "power-fail-late" or "stop-fault" or "eof-fault";
         double from = double.TryParse(startArgument, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsed) ? parsed : 0;
         var gate = new object();
         Stopwatch? playing = null;
         double Elapsed() { lock (gate) return playing?.Elapsed.TotalSeconds ?? 0; }
-        double Position() => from + 10 * (mode switch { "stall" or "pause" => Math.Min(Elapsed(), 0.6), _ => Elapsed() });
+        double Position() => from + 10 * (mode switch { "stall" or "playlist-stall" or "pause" => Math.Min(Elapsed(), 0.6), _ => Elapsed() });
         bool Frozen() => mode is "freeze" or "freeze-crash" && Elapsed() > 1.0;
 
         var exit = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -79,6 +81,7 @@ internal static class PlaybackRecoveryTests
         async Task Serve(NamedPipeServerStream pipe)
         {
             bool healthClient = false;
+            int playingPositionReads = 0;
             try
             {
                 using var reader = new StreamReader(pipe, leaveOpen: true);
@@ -92,6 +95,21 @@ internal static class PlaybackRecoveryTests
                     using var message = JsonDocument.Parse(line);
                     var command = message.RootElement.GetProperty("command");
                     string name = command[0].GetString()!;
+                    if (playlistFailure && name == "observe_property" && command[2].GetString() == "playlist")
+                    {
+                        int subscription = command[1].GetInt32();
+                        var entries = args.SkipWhile(x => x != "--").Skip(1).Select((filename, index) =>
+                            new { filename, id = index + 1, playing = index == 1 && mode != "playlist-unknown" }).ToArray();
+                        await writer.WriteLineAsync(JsonSerializer.Serialize(new { @event = "property-change", id = subscription,
+                            name = "playlist", data = entries }));
+                        if (mode == "playlist-changed")
+                        {
+                            await Task.Delay(650, lifetime.Token);
+                            await writer.WriteLineAsync(JsonSerializer.Serialize(new { @event = "property-change", id = subscription,
+                                name = "playlist", data = entries.Reverse() }));
+                        }
+                        continue;
+                    }
                     string? prop = command.GetArrayLength() > 1 ? command[1].GetString() : null;
                     if (prop == "container-fps") healthClient = true;
                     object? data = prop switch
@@ -104,6 +122,9 @@ internal static class PlaybackRecoveryTests
                         "hwdec-current" when mode == "play" => "no",
                         "gpu-api" => "d3d11",
                         "gpu-context" => "d3d11",
+                        "playlist-playing-pos" when playlistFailure && mode != "playlist-unknown" =>
+                            mode == "playlist-straddled" && ++playingPositionReads % 2 == 0 ? 0 : 1,
+                        "playlist/1/id" when playlistFailure => 2,
                         "time-pos" when shortSession => 0.25,
                         "duration" when shortSession => 2.0,
                         "time-pos" when progresses => Position(),
@@ -175,16 +196,22 @@ internal static class PlaybackRecoveryTests
                 await Task.Delay(400);
                 Environment.Exit(unchecked((int)0xC0000005));
             });
-        if (mode is "crash-late" or "freeze-crash" or "gpu-lost-late" or "power-fail-late")
+        if (playlistFailure || mode is "crash-late" or "freeze-crash" or "gpu-lost-late" or "power-fail-late")
             _ = Task.Run(async () =>
             {
                 while (Elapsed() < (mode == "freeze-crash" ? 1.6 : 1.2)) await Task.Delay(20);
-                if (mode is "gpu-lost-late" or "power-fail-late")
+                if (playlistFailure || mode is "gpu-lost-late" or "power-fail-late")
                 {
-                    if (mode == "gpu-lost-late") Console.Error.WriteLine("vkQueueSubmit failed: DXGI_ERROR_DEVICE_REMOVED (0x887A0005)");
+                    if (playlistFailure || mode == "gpu-lost-late") Console.Error.WriteLine("vkQueueSubmit failed: DXGI_ERROR_DEVICE_REMOVED (0x887A0005)");
                     File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "behavior.txt"), "play");
                 }
                 Environment.Exit(unchecked((int)0xC0000005));
+            });
+        if (playlistStall)
+            _ = Task.Run(async () =>
+            {
+                while (Elapsed() < 1.8) await Task.Delay(20);
+                exit.TrySetResult(0);
             });
         return await exit.Task.WaitAsync(TimeSpan.FromSeconds(30));
     }
@@ -283,6 +310,61 @@ internal static class PlaybackRecoveryTests
                 }
                 File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), "base");
                 if (only == "stable-end") return;
+            }
+            if (only is null or "playlist-recovery")
+            {
+                string nextMedia = Path.Combine(root, "second-source.mkv");
+                File.WriteAllText(nextMedia, "second protocol fixture");
+                var playlistService = new PlaybackService { NativeDolbyVision = null, HealthPolicy = FastHealth };
+                var playlist = await playlistService.PrepareAsync([media, nextMedia], new("Reference", "Off", "Off", false, false),
+                    new SystemSummary { MpvPath = stableExe }, new AppSettings { AutoHdrSwitch = false }, new(1280, 720));
+                foreach (string mode in new[] { "playlist-known", "playlist-unknown", "playlist-changed", "playlist-straddled" })
+                {
+                    File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), mode);
+                    const string optionShapedSource = "--start=literal-media.mkv";
+                    // Retain the launch boundary even if a caller supplied a filename
+                    // that looks like an option.
+                    var request = playlist with { Arguments = playlist.Arguments.Add(optionShapedSource) };
+                    int exitCode = await playlistService.LaunchAsync(request, 2);
+                    var report = playlistService.LastReport!;
+                    if (mode == "playlist-known")
+                    {
+                        var recovery = report.Attempts.Last();
+                        var options = recovery.Arguments.TakeWhile(x => x != "--").ToArray();
+                        check(exitCode == 0 && report.Attempts.Count == 2 && recovery.RecoveryResumeAt > 0 &&
+                              options.Contains("--playlist-start=1") &&
+                              options.Contains("--script-opts-append=adaptive-playback-resume_index=1") &&
+                              options.Any(x => x.StartsWith("--script-opts-append=adaptive-playback-resume_start=")) &&
+                              !options.Any(x => x.StartsWith("--start=")) &&
+                              recovery.Arguments.SkipWhile(x => x != "--").Skip(1).SequenceEqual([media, nextMedia, optionShapedSource]) &&
+                              report.Recovery.FirstOrDefault()?.LaunchedPlaylistIndex == 1 &&
+                              report.FallbackHistory.Any(x => x.Contains("requested a seek") && x.Contains("playlist item 2")),
+                            "PLAYLIST RECOVERY: compatibility retry resumes the second observed item and preserves the queue");
+                    }
+                    else check(exitCode != 0 && report.Attempts.Count == 1 && report.Recovery.All(x => x.LaunchedAttempt is null) &&
+                               report.FallbackHistory.Any(x => x.Contains("active playlist item")),
+                        $"PLAYLIST RECOVERY: explain and skip recovery when the playlist is {mode[9..]}");
+                }
+                // This player stalls across an observed power transition, then
+                // exits on its own. Recovery must not stop a playlist whose
+                // replacement it cannot verify.
+                File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), "playlist-stall");
+                int powerRead = 0;
+                var stalledService = new PlaybackService
+                {
+                    NativeDolbyVision = null,
+                    HealthPolicy = FastHealth,
+                    TransitionObserverFactory = display => new(display, () => Interlocked.Increment(ref powerRead) == 1
+                        ? new(10_000, 10_000, 1, 0) : new(14_000, 11_000, 1, 0)),
+                };
+                int stalledExit = await stalledService.LaunchAsync(playlist);
+                var stalledHealth = stalledService.LastPlaybackHealth;
+                check(stalledExit == 0 && stalledHealth is { WorstCondition: SustainedPlaybackHealth.Stalled } &&
+                      stalledHealth.State != SustainedPlaybackHealth.RecoveryStopped && stalledService.LastReport!.Attempts.Count == 1,
+                    $"PLAYLIST RECOVERY: an unverified live playlist stall is observed without stopping the active player " +
+                    $"(exit {stalledExit}, state {stalledHealth?.State}, worst {stalledHealth?.WorstCondition})");
+                File.WriteAllText(Path.Combine(stableDir, "behavior.txt"), "base");
+                if (only == "playlist-recovery") return;
             }
             void Mode(NativeDvRuntimeDescriptor d, string mode) => File.WriteAllText(Path.Combine(storeRoot, d.VersionId, "behavior.txt"), mode);
             if (only is null or "validation")
